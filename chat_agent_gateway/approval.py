@@ -19,6 +19,7 @@ class Request:
     channel_id: str
     root_id: str
     update: str = ""
+    direct_message: bool = False
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,8 @@ class Approvals:
         del payload["event_id"]
         if not request.update:
             del payload["update"]
+        if not request.direct_message:
+            del payload["direct_message"]
         serialized = json.dumps(payload, sort_keys=True)
         event_ids = {request.event_id}
         if related_event_id:

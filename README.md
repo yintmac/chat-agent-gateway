@@ -4,10 +4,11 @@ Chat Agent Gateway connects chat platforms to AI agents so you can assign tasks,
 
 ## Using the gateway
 
-The built-in Lark bot uses Chinese labels and commands. The examples below show the exact text to send.
+The built-in Lark bot displays Chinese labels. You can write OpenProject questions in Chinese or English.
 
 - Send a task as a text message in your private chat with the Lark bot. Follow-up messages stay in the current conversation, including after a restart. Send `新对话` (new conversation) to start a new topic, or put the command and your request in one message, such as `新对话 Summarize this issue`.
 - With OpenProject configured, send `查一下 OP 上我有哪些未关闭工单` (list my open OpenProject work packages). The bot queries OpenProject and returns the IDs, statuses, and links for open work packages assigned to you.
+- With OpenProject configured and the Codex backend selected, send a ticket number or link to see its status, assignee, and latest comment. You can search by title and follow up in the same conversation, for example, “Any progress on that ticket?”
 - Open the pinned **任务进度** (Task Progress) card to see the current step, elapsed time, queue order, and up to five recent tasks that finished or hit a blocker. The card updates in place and shows when it last refreshed. Send `进度` (progress) to find it.
 - With the relevant integrations enabled, OpenProject updates and Mattermost @mentions appear as notices in Lark. Use **Reply** on a notice and say what you want done, for example, “Explain this status change.” The bot replies to your message. Replying to an older conversation message brings that topic back into focus.
 - On macOS, double-click **Chat Agent Gateway.app** to open the desktop monitor. On Windows, run the monitor command in the setup section below. The monitor shows whether the gateway is running, the queue size, elapsed time, and steps reported by the backend. It follows the current task by default. You can select a recent task or keep the window on top. The gateway continues running when you close the monitor.
@@ -97,7 +98,7 @@ uv run --locked --no-sync python -m chat_agent_gateway lark migrate
 
 When configured, the gateway checks OpenProject every 60 seconds. The Lark channel accepts new conversation requests only as private text messages from the paired account. Repeated delivery of the same message queues it once. If you switch back to Mattermost, check the pending tasks and OpenProject checkpoints on both sides.
 
-## Receiving Mattermost mentions in Lark
+## Receiving Mattermost direct messages and mentions in Lark
 
 After configuring Mattermost, run the binding command in a terminal. Sign in with your Mattermost account and enter the verification code if prompted.
 
@@ -105,7 +106,7 @@ After configuring Mattermost, run the binding command in a terminal. Sign in wit
 uv run --locked --no-sync python -m chat_agent_gateway lark bind-mm
 ```
 
-The gateway stores the session in macOS Keychain or Windows Credential Manager and loads it automatically. Run `bind-mm` again when the session expires. New messages that directly mention you appear as Lark notices. Click **看原消息** (View original message) to open Mattermost. If the notice references exactly one OpenProject work package, the gateway reads that work package when you reply to the notice. The listener reconnects after a disconnect. Check Mattermost for messages received while it was offline.
+The gateway stores the session in macOS Keychain or Windows Credential Manager and loads it automatically. Run `bind-mm` again when the session expires. Incoming one-to-one messages and direct mentions appear in your paired Lark chat. Click **看原消息** (View original message) to open Mattermost. If the notice references exactly one OpenProject work package, the gateway reads that work package when you reply to the notice. The listener reconnects after a disconnect. Check Mattermost for messages received while it was offline.
 
 ## Channels and agent backends
 

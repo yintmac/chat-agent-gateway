@@ -68,7 +68,7 @@ def snapshot(state, selected=None):
         tasks = db.execute(
             f"""
             SELECT {TASK_COLUMNS}
-            FROM task WHERE status IN ('approved','running','ready','sending','sent')
+            FROM task WHERE status IN ('approved','running','ready','sending','sent','reply_unconfirmed')
             ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'sending' THEN 1 WHEN 'ready' THEN 2
                      WHEN 'approved' THEN 3 ELSE 4 END,
                      CASE WHEN status='approved' THEN id END, id DESC LIMIT ?
@@ -119,6 +119,7 @@ def status_text(task, online):
         "ready": "等待回传",
         "sending": "正在回传",
         "sent": "已回复",
+        "reply_unconfirmed": "回复送达未确认",
     }[state]
 
 
@@ -147,8 +148,9 @@ def board_snapshot(path, limit):
         ).fetchall()
         recent = db.execute(
             f"""
-            SELECT {TASK_COLUMNS} FROM task WHERE status='sent'
-            ORDER BY (SELECT max(id) FROM run_event WHERE task_id=task.id AND kind='sent') DESC,
+            SELECT {TASK_COLUMNS} FROM task WHERE status IN ('sent','reply_unconfirmed')
+            ORDER BY (SELECT max(id) FROM run_event WHERE task_id=task.id
+                      AND kind IN ('sent','reply_unconfirmed')) DESC,
                      id DESC
             LIMIT ?
             """,

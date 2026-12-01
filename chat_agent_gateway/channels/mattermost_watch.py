@@ -1,4 +1,4 @@
-"""Read personal Mattermost mentions for the Lark approval queue."""
+"""Read personal Mattermost mentions and direct messages for Lark."""
 
 import asyncio
 import json
@@ -22,6 +22,7 @@ from .mattermost import (
     mattermost_identity,
     mattermost_request,
     mattermost_socket,
+    mm_id,
     sign_in_mattermost,
 )
 
@@ -64,14 +65,25 @@ def generation(path):
         return None
 
 
-def enqueue_mention(event, person, approvals):
+def enqueue_notification(event, person, approvals):
     if event.get("event") != "posted":
         return
     data = event["data"]
     record = json.loads(data["post"])
+    direct_message = data.get("channel_type") == "D"
+    if direct_message:
+        sender = mm_id(record["user_id"])
+        expected_channel = "__".join(sorted((person["id"], sender)))
+        if data.get("channel_name") != expected_channel:
+            return
     mentions = json.loads(data.get("mentions") or "[]")
     request = mattermost_request(
-        record, mentions, person["id"], person["username"], None
+        record,
+        mentions,
+        person["id"],
+        person["username"],
+        None,
+        direct_message=direct_message,
     )
     if request:
         approvals.enqueue(request)
@@ -109,7 +121,7 @@ async def watch_mattermost(path, approvals):
             person = await asyncio.to_thread(mattermost_identity, mm)
             async with mattermost_socket(mm) as socket:
                 had_connection = True
-                print("Mattermost @ 提醒监听已连接。", flush=True)
+                print("Mattermost 私聊与 @ 提醒监听已连接。", flush=True)
                 while generation(path) == stamp:
                     if expires is not None and time() >= expires:
                         raise ApiError(MATTERMOST, 401)
@@ -118,7 +130,7 @@ async def watch_mattermost(path, approvals):
                     except TimeoutError:
                         continue
                     await asyncio.to_thread(
-                        enqueue_mention, json.loads(raw), person, approvals
+                        enqueue_notification, json.loads(raw), person, approvals
                     )
         except ApiError as error:
             if error.status in (401, 403):
@@ -141,7 +153,9 @@ async def watch_mattermost(path, approvals):
             WebSocketException,
         ) as error:
             if had_connection:
-                message = "Mattermost 已断开，离线期间的 @ 消息需在 Mattermost 核对"
+                message = (
+                    "Mattermost 已断开，离线期间的私聊和 @ 消息需在 Mattermost 核对"
+                )
                 had_connection = False
             else:
                 message = "Mattermost 连接失败"

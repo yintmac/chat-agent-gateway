@@ -359,8 +359,16 @@ class PilotTests(unittest.TestCase):
             event(COLLEAGUE, CHANNEL, ORIGINAL, "只是讨论")["data"]["post"]
         )
         self.assertIsNone(mattermost_request(record, [], ME, "operator", None))
-        record["message"] = "@channel 帮我看一下"
-        self.assertIsNone(mattermost_request(record, [ME], ME, "operator", None))
+        for text in (
+            "@channel 帮我看一下",
+            "邮箱 a@operator.example",
+            "请问 @operator-team",
+        ):
+            with self.subTest(text=text):
+                record["message"] = text
+                self.assertIsNone(
+                    mattermost_request(record, [ME], ME, "operator", None)
+                )
 
     def test_worktree_selection_refuses_path_escape_and_uses_configured_branch(self):
         repo = self.path / "sample-app"
@@ -421,7 +429,9 @@ class CodexRoutingTests(unittest.TestCase):
         }
 
     def run_with_decision(self, decision, *, progress=None):
-        output = AsyncMock(side_effect=[json.dumps(decision), "已处理。"])
+        output = AsyncMock(
+            side_effect=[json.dumps({"openproject_read": None, **decision}), "已处理。"]
+        )
         with (
             patch(
                 "chat_agent_gateway.backends.codex.available_repositories",
@@ -498,12 +508,29 @@ class CodexRoutingTests(unittest.TestCase):
                         }
                     )
 
+    def test_openproject_route_requires_a_channel_read_capability(self):
+        with self.assertRaisesRegex(
+            BridgeError, "未经允许或无法核对的 OpenProject 查询"
+        ):
+            self.run_with_decision(
+                {
+                    "mode": "openproject_read",
+                    "repository": None,
+                    "evidence_file": None,
+                    "reason": "需要最新状态。",
+                    "openproject_read": {
+                        "action": "ticket_progress",
+                        "argument": "123",
+                    },
+                }
+            )
+
     def test_posted_legacy_approval_does_not_gain_automatic_write_scope(self):
         legacy = dict(self.request)
         del legacy["auto_route"]
         with (
             patch(
-                "chat_agent_gateway.backends.codex.locate_repository", new=AsyncMock()
+                "chat_agent_gateway.backends.codex.route_request", new=AsyncMock()
             ) as route,
             patch(
                 "chat_agent_gateway.backends.codex.codex_output",
@@ -526,6 +553,7 @@ class CodexRoutingTests(unittest.TestCase):
                 "repository": "alpha",
                 "evidence_file": "README.md",
                 "reason": "源文件",
+                "openproject_read": None,
             }
         )
         with (

@@ -476,8 +476,10 @@ class Monitor:
         if task:
             title = " ".join((task["title"] or "").split()) or "未命名任务"
             detail = f"#{task['id']}  ·  {status_text(task, online)}"
-            if task["is_blocked"] or (
-                not online and task["status"] in ("running", "sending")
+            if (
+                task["is_blocked"]
+                or task["status"] == "reply_unconfirmed"
+                or (not online and task["status"] in ("running", "sending"))
             ):
                 color = AMBER
             elif task["status"] == "running":

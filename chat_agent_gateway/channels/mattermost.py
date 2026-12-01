@@ -267,13 +267,20 @@ def plain_message(value, limit):
     return text
 
 
-def mattermost_request(record, mentions, owner, username, op):
-    if record["user_id"] == owner or owner not in mentions or record.get("type"):
+def mattermost_request(record, mentions, owner, username, op, *, direct_message=False):
+    if (
+        record["user_id"] == owner
+        or record.get("type")
+        or (not direct_message and owner not in mentions)
+    ):
         return None
     post_id = mm_id(record["id"])
     message = record["message"]
-    if not re.search(
-        rf"(?<![\w@])@{re.escape(username)}(?![\w.-])", message, re.IGNORECASE
+    # Mattermost usernames are ASCII. A Chinese character can abut a mention.
+    if not direct_message and not re.search(
+        rf"(?<![\w@])@{re.escape(username)}(?![\w.-])",
+        message,
+        re.IGNORECASE | re.ASCII,
     ):
         return None
     tickets = sorted(set(TICKET_REF.findall(message)))
@@ -287,6 +294,7 @@ def mattermost_request(record, mentions, owner, username, op):
         summary=message,
         channel_id=mm_id(record["channel_id"]),
         root_id=mm_id(record.get("root_id") or post_id),
+        direct_message=direct_message,
     )
 
 

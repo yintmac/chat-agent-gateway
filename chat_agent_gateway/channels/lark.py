@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tempfile
 from contextlib import closing, contextmanager
+from functools import partial
 from getpass import GetPassWarning, getpass
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -42,7 +43,17 @@ from ..notify import (
     openproject_client,
     write_state,
 )
-from ..openproject_watch import assigned_open_ticket_report, ticket_summary
+from ..openproject_queries import (
+    NUMBER_TOKEN,
+    TICKET_TOPIC,
+    ticket_references,
+)
+from ..openproject_watch import (
+    assigned_open_ticket_report,
+    search_ticket_report,
+    ticket_progress_report,
+    ticket_summary,
+)
 from ..paths import STATE_DIR as MATTERMOST_STATE
 from ..workflow import ApprovalWorkflow, RunJob
 from .lark_progress import (
@@ -391,7 +402,7 @@ def ticket_card(task, request):
         MATTERMOST and request["source"].startswith(f"{MATTERMOST}/_redirect/pl/")
     )
     if from_mattermost:
-        title = "Mattermost @你"
+        title = "Mattermost 私聊" if request.get("direct_message") else "Mattermost @你"
         if request["topic"].startswith("ticket:"):
             title += f" · #{request['topic'].removeprefix('ticket:')}"
         update = body = request["summary"]
@@ -494,17 +505,30 @@ class LarkChannel(ApprovalWorkflow):
             if OPEN_TICKETS_QUERY.fullmatch(instruction):
                 if self.op is None:
                     raise BridgeError("请先配置 OpenProject，再查询名下工单。")
-                progress("查询 OpenProject 未关闭工单", detail="范围为分配给你的工单")
-                result, count = await asyncio.to_thread(
-                    assigned_open_ticket_report, self.op
+                return await self.read_openproject(
+                    task_id, progress, (), (), "assigned_open", None
                 )
-                body = text_reply_body(reply_text(result))
-                if len(lark.JSON.marshal(body).encode("utf-8")) > LARK_TEXT_LIMIT_BYTES:
-                    raise BridgeError(
-                        f"OpenProject 查到 {count} 条未关闭工单，完整列表超过 Lark 单条文本上限。"
+            if self.op is not None:
+                current = request["summary"]
+                current_ids = tuple(
+                    dict.fromkeys(
+                        (*ticket_references(current), *NUMBER_TOKEN.findall(current))
                     )
-                progress("OpenProject 查询完成", detail=f"共 {count} 条未关闭工单")
-                return result, False
+                )
+                conversation_ids = await asyncio.to_thread(
+                    self.ticket_context, task_id, request
+                )
+                request["openproject_scope"] = {
+                    "current_message_ids": current_ids,
+                    "conversation_ticket_ids": conversation_ids,
+                }
+                request["openproject_read"] = partial(
+                    self.read_openproject,
+                    task_id,
+                    progress,
+                    current_ids,
+                    conversation_ids,
+                )
             request["history"] = lambda: self.dialogs.history(task_id)
         if MATTERMOST and request["source"].startswith(f"{MATTERMOST}/_redirect/pl/"):
             ticket_id = request["topic"].removeprefix("ticket:")
@@ -520,6 +544,85 @@ class LarkChannel(ApprovalWorkflow):
                 key = "reference" if request.get("conversation") else "summary"
                 request[key] += "\n\n" + ticket_summary(ticket)
         return await self.run_job(request, progress=progress)
+
+    def ticket_context(self, task_id, request):
+        with closing(
+            self.dialogs.recent_ticket_turns(task_id, request.get("quoted_turn"))
+        ) as turns:
+            for instruction, resolved_id, has_lookup in turns:
+                if has_lookup:
+                    return (resolved_id,) if resolved_id else ()
+                references = ticket_references(instruction)
+                if references:
+                    return references
+                bare_number = NUMBER_TOKEN.fullmatch(instruction.strip())
+                if bare_number:
+                    return (bare_number[1],)
+        topic = TICKET_TOPIC.fullmatch(request["topic"])
+        if topic:
+            source = request["source"]
+            if source == f"{OPENPROJECT}/work_packages/{topic[1]}" or (
+                MATTERMOST and source.startswith(f"{MATTERMOST}/_redirect/pl/")
+            ):
+                return (topic[1],)
+        return ()
+
+    async def read_openproject(
+        self, task_id, progress, current_ids, conversation_ids, action, argument
+    ):
+        if action == "assigned_open" and argument is None:
+            return await self.openproject_reply(
+                task_id,
+                progress,
+                assigned_open_ticket_report,
+                kind="未关闭工单",
+                detail="范围为分配给你的工单",
+            )
+        if action == "search_title" and argument and argument.strip():
+            return await self.openproject_reply(
+                task_id,
+                progress,
+                search_ticket_report,
+                argument.strip(),
+                kind="工单",
+                detail="按标题关键词搜索",
+            )
+        if action == "ticket_progress":
+            if argument not in (*current_ids, *conversation_ids):
+                progress("需要确认工单编号")
+                return "请提供要查看的 OpenProject 工单号。", True
+            return await self.openproject_reply(
+                task_id,
+                progress,
+                ticket_progress_report,
+                argument,
+                kind="工单进度",
+                detail=f"工单 #{argument}",
+            )
+        raise BridgeError("OpenProject 查询操作或参数无法核对。")
+
+    async def openproject_reply(self, task_id, progress, report, *args, kind, detail):
+        progress(f"查询 OpenProject {kind}", detail=detail)
+        ticket_id = args[0] if report is ticket_progress_report else None
+        self.dialogs.remember_openproject_ticket(task_id, ticket_id)
+        result = await asyncio.to_thread(report, self.op, *args)
+        body = text_reply_body(reply_text(result.text))
+        if len(lark.JSON.marshal(body).encode("utf-8")) > LARK_TEXT_LIMIT_BYTES:
+            if ticket_id:
+                raise BridgeError(
+                    f"工单 #{ticket_id} 的最新评论超过 Lark 单条文本上限。"
+                    f"{OPENPROJECT}/work_packages/{ticket_id}/activity"
+                )
+            raise BridgeError(
+                f"OpenProject 查到 {result.count} 条{kind}，完整列表超过 Lark 单条文本上限。"
+            )
+        if result.ticket_id and result.ticket_id != ticket_id:
+            self.dialogs.remember_openproject_ticket(task_id, result.ticket_id)
+        progress(
+            "OpenProject 查询完成",
+            detail=detail if ticket_id else f"共 {result.count} 条{kind}",
+        )
+        return result.text, False
 
     def receive(self, data):
         details = action_data(data, self.approvals.owner_id)
@@ -594,7 +697,17 @@ class LarkChannel(ApprovalWorkflow):
                 target = self.dialogs.reply_target(task)
                 if target:
                     # Preserve code and comparisons in text while neutralizing Lark mentions.
-                    post_id = self.messages.reply(target, reply_text(result))
+                    try:
+                        post_id = self.messages.reply(target, reply_text(result))
+                    except BridgeError as error:
+                        if not self.dialogs.mark_reply_unconfirmed(task, str(error)):
+                            raise
+                        print(
+                            f"Lark 私聊任务 #{task} 回复送达未确认。{error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        continue
                 else:
                     header = f"审批{task}"
                     if topic and topic.startswith("ticket:"):

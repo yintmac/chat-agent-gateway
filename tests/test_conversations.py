@@ -9,6 +9,7 @@ from chat_agent_gateway.approval import Approvals, Request
 from chat_agent_gateway.channels.lark import LarkChannel
 from chat_agent_gateway.conversations import Conversations
 from chat_agent_gateway.notify import BridgeError
+from chat_agent_gateway.progress import board_snapshot, snapshot, status_text
 from tests.test_lark_pilot import INBOX, OWNER, callback, direct_message
 
 
@@ -123,19 +124,33 @@ class ConversationTests(unittest.TestCase):
         self.backend.assert_awaited_once()
         self.assertEqual(self.backend.await_args.args[0]["summary"], "只解释范围")
 
-    def test_blocker_replies_to_origin_and_an_uncertain_send_is_never_repeated(self):
-        self.backend.side_effect = BridgeError("需要补充工单号")
+    def test_uncertain_private_reply_is_recorded_without_stopping_later_delivery(self):
+        self.backend.side_effect = [BridgeError("需要补充工单号"), ("已处理", False)]
         self.channel.receive_message(direct_message("继续", message="original"))
+        self.channel.receive_message(direct_message("新问题", message="other"))
         asyncio.run(self.channel.execute())
-        self.messages.reply.side_effect = BridgeError("发送结果不明")
-        with self.assertRaisesRegex(BridgeError, "不明"):
-            self.channel.deliver()
+        self.messages.reply.side_effect = [BridgeError("发送结果不明"), "answer"]
         self.channel.deliver()
+
+        self.channel = self.reopen()
         self.channel.receive_message(direct_message("继续", message="original"))
         asyncio.run(self.channel.execute())
-        self.assertEqual(self.queue.tasks_in("sending"), [1])
-        self.backend.assert_awaited_once()
-        self.messages.reply.assert_called_once_with(
-            "original", "这次处理卡住了。需要补充工单号"
+        self.channel.deliver()
+        self.assertEqual(self.queue.tasks_in("sending"), [])
+        self.assertEqual(self.queue.tasks_in("reply_unconfirmed"), [1])
+        self.assertEqual(self.queue.tasks_in("sent"), [2])
+        self.assertEqual(self.backend.await_count, 2)
+        self.assertEqual(list(self.channel.dialogs.history(2)), [{"user": "继续"}])
+        self.assertEqual(
+            [call.args for call in self.messages.reply.call_args_list],
+            [("original", "这次处理卡住了。需要补充工单号"), ("other", "已处理")],
         )
         self.messages.send.assert_not_called()
+
+        view = snapshot(self.path, selected=1)
+        self.assertEqual(view["interrupted"], 0)
+        self.assertEqual(view["events"][-1][1:], ("回复送达未确认", "发送结果不明"))
+        self.assertEqual(view["result_preview"], "这次处理卡住了。需要补充工单号")
+        _, _, recent, _, _ = board_snapshot(self.queue.path, 2)
+        self.assertEqual([task["id"] for task in recent], [2, 1])
+        self.assertEqual(status_text(recent[-1], True), "回复送达未确认")

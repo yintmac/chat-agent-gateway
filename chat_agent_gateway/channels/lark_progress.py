@@ -14,8 +14,8 @@ from ..notify import BridgeError
 from ..progress import board_snapshot, status_text
 
 REFRESH_SECONDS = 4
-ELAPSED_REFRESH_SECONDS = 30
 FAILED_REFRESH_SECONDS = 30
+MAX_FAILED_REFRESH_SECONDS = 15 * 60
 CARD_LIFETIME_SECONDS = 14 * 24 * 60 * 60
 PIN_ROTATION_LEAD_SECONDS = 60 * 60
 PIN_MARKER = "pin-progress"
@@ -58,9 +58,11 @@ def progress_card(view, stamp, chat):
                 if task["started"] is not None:
                     end = task["ended"] if task["ended"] is not None else stamp
                     elapsed = max(0, end - task["started"])
-                    line += f" · 已用 {elapsed // 60} 分 {elapsed % 60} 秒"
+                    line += f" · 更新时已用 {elapsed // 60} 分 {elapsed % 60} 秒"
                 if task["step"]:
                     line += " · " + task["step"][:160]
+            elif task["status"] == "reply_unconfirmed":
+                line += f" · {status_text(task, True)}"
             elif count is None:
                 line += " · " + ("受阻" if task["is_blocked"] else "已完成")
             lines.append(line)
@@ -118,8 +120,8 @@ class ProgressBoard:
         self.lock = Lock()
         self.pending = None
         self.last_view = None
-        self.last_updated = 0
         self.retry_after = 0.0
+        self.retry_delay = FAILED_REFRESH_SECONDS
         with closing(approvals.connect()) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS lark_progress_card (
@@ -200,7 +202,8 @@ class ProgressBoard:
             raise BridgeError(f"{error}，需先核对私聊中的看板投递") from None
         post = PostedCard(chat, message, position, "", stamp)
         self.save(post, published=True)
-        self.last_updated = stamp
+        # A card sent before the chat ID is known needs one patch to add its link.
+        self.last_view = view if previous else None
         return post
 
     def sync_pin(self, post):
@@ -233,7 +236,8 @@ class ProgressBoard:
                 str(error) if isinstance(error, BridgeError) else type(error).__name__
             )
             print(f"Lark 进度看板更新失败（{detail}）。", file=sys.stderr, flush=True)
-            self.retry_after = monotonic() + FAILED_REFRESH_SECONDS
+            self.retry_after = monotonic() + self.retry_delay
+            self.retry_delay = min(self.retry_delay * 2, MAX_FAILED_REFRESH_SECONDS)
             if request:
                 try:
                     self.messages.reply(
@@ -247,6 +251,7 @@ class ProgressBoard:
                     )
         else:
             self.retry_after = 0.0
+            self.retry_delay = FAILED_REFRESH_SECONDS
 
     def refresh_card(self, request, stamp):
         post = self.post
@@ -259,10 +264,19 @@ class ProgressBoard:
             raise BridgeError("进度命令与当前看板的私聊不一致")
 
         view = board_snapshot(self.approvals.path, ROWS_PER_SECTION)
-        refresh_elapsed = stamp - self.last_updated >= ELAPSED_REFRESH_SECONDS and any(
-            task["status"] == "running" for task in view[0]
+        needs_rotation = (
+            self.pin
+            and post is not None
+            and stamp - post.created
+            >= CARD_LIFETIME_SECONDS - PIN_ROTATION_LEAD_SECONDS
+            and self.pinned_message == post.message
+            and not self.publish_pending
         )
-        if post and (request is not None or view != self.last_view or refresh_elapsed):
+        if (
+            post
+            and not needs_rotation
+            and (request is not None or view != self.last_view)
+        ):
             try:
                 self.messages.update_card(
                     post.message, progress_card(view, stamp, post.chat)
@@ -271,19 +285,11 @@ class ProgressBoard:
                 self.save(None)
                 post = None
             else:
-                self.last_updated = stamp
+                self.last_view = view
 
-        published = False
         if self.pin:
-            needs_rotation = (
-                post is not None
-                and stamp - post.created
-                >= CARD_LIFETIME_SECONDS - PIN_ROTATION_LEAD_SECONDS
-                and self.pinned_message == post.message
-            )
             if (post is None or needs_rotation) and not self.publish_pending:
                 post = self.publish_pinned(view, stamp, post)
-                published = True
             if post is not None and self.pinned_message != post.message:
                 self.sync_pin(post)
 
@@ -296,11 +302,10 @@ class ProgressBoard:
                     chat, progress_card(view, stamp, chat), uuid=f"{command}-progress"
                 )
                 self.save(PostedCard(chat, message, position, command, stamp))
-                self.last_updated = stamp
+                self.last_view = view
             elif post.command != command:
                 self.messages.reply(
                     command,
                     "打开任务进度看板\n" + chat_link(post.chat, post.position),
                     uuid=f"{command}-progress-link",
                 )
-        self.last_view = None if published else view

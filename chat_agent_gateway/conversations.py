@@ -63,9 +63,10 @@ class Conversations:
             if existing:
                 return existing[0]
             dialog = None
+            quoted_turn = None
             note = None
             if references and not fresh:
-                dialog = self._quoted_dialog(db, chat, references)
+                dialog, quoted_turn = self._quoted_dialog(db, chat, references)
                 if dialog is None:
                     note = "找不到这条引用的上下文。请回复机器人的工单提醒，或在私聊中直接发完整需求。"
             elif not fresh:
@@ -109,6 +110,8 @@ class Conversations:
                 "channel_id": chat,
                 "root_id": message,
             }
+            if quoted_turn is not None:
+                request["quoted_turn"] = quoted_turn
             blocked = dialog is None
             status, label = "approved", "收到消息，已进入队列"
             if note:
@@ -137,14 +140,14 @@ class Conversations:
         for ref in dict.fromkeys(references):
             row = db.execute(
                 """
-                SELECT c.dialog FROM chat_turn c JOIN dialog d ON d.id=c.dialog
+                SELECT c.dialog,t.id FROM chat_turn c JOIN dialog d ON d.id=c.dialog
                 JOIN task t ON t.id=c.task_id
                 WHERE d.chat=? AND (c.message=? OR t.result_post_id=?)
             """,
                 (chat, ref, ref),
             ).fetchone()
             if row:
-                return row[0]
+                return row
             notice = db.execute(
                 """
                 SELECT id FROM task WHERE (approval_post_id=? OR result_post_id=?)
@@ -164,8 +167,8 @@ class Conversations:
                 )
                 return db.execute(
                     "SELECT id FROM dialog WHERE chat=? AND notice=?", (chat, notice[0])
-                ).fetchone()[0]
-        return None
+                ).fetchone()[0], None
+        return None, None
 
     def history(self, task):
         """Stream all previous turns, releasing the read snapshot between pages."""
@@ -174,7 +177,8 @@ class Conversations:
             with closing(self.approvals.connect()) as db:
                 rows = db.execute(
                     """
-                    SELECT t.id,json_extract(t.request,'$.summary'),t.result FROM chat_turn c
+                    SELECT t.id,json_extract(t.request,'$.summary'),t.result,t.status
+                    FROM chat_turn c
                     JOIN task t ON t.id=c.task_id
                     WHERE c.dialog=(SELECT dialog FROM chat_turn WHERE task_id=?)
                       AND c.task_id>? AND c.task_id<? AND t.result IS NOT NULL
@@ -184,8 +188,11 @@ class Conversations:
                 ).fetchall()
             if not rows:
                 return
-            for cursor, instruction, answer in rows:
-                yield {"user": instruction, "assistant": answer}
+            for cursor, instruction, answer, status in rows:
+                turn = {"user": instruction}
+                if status != "reply_unconfirmed":
+                    turn["assistant"] = answer
+                yield turn
 
     def reply_target(self, task):
         with closing(self.approvals.connect()) as db:
@@ -193,6 +200,55 @@ class Conversations:
                 "SELECT message FROM chat_turn WHERE task_id=?", (task,)
             ).fetchone()
         return row[0] if row else None
+
+    def recent_ticket_turns(self, task, quoted_turn):
+        """Read owner messages and OpenProject lookup context, newest first."""
+        last = quoted_turn if quoted_turn is not None else task - 1
+        with closing(self.approvals.connect()) as db:
+            yield from db.execute(
+                """
+                SELECT json_extract(t.request,'$.summary'),
+                    CASE WHEN t.status != 'reply_unconfirmed'
+                        THEN json_extract(t.request,'$.openproject_ticket_id') END,
+                    t.result IS NOT NULL
+                        AND json_type(t.request,'$.openproject_ticket_id') IS NOT NULL
+                FROM chat_turn c JOIN task t ON t.id=c.task_id
+                WHERE c.dialog=(SELECT dialog FROM chat_turn WHERE task_id=?)
+                  AND c.task_id<=?
+                ORDER BY c.task_id DESC
+                """,
+                (task, last),
+            )
+
+    def remember_openproject_ticket(self, task, ticket_id):
+        with closing(self.approvals.connect()) as db, db:
+            db.execute(
+                """
+                UPDATE task SET request=json_set(request,'$.openproject_ticket_id',?)
+                WHERE id=? AND status='running'
+                """,
+                (ticket_id, task),
+            )
+
+    def mark_reply_unconfirmed(self, task, detail):
+        with closing(self.approvals.connect()) as db, db:
+            changed = db.execute(
+                """
+                UPDATE task SET status='reply_unconfirmed'
+                WHERE id=? AND status='sending'
+                  AND EXISTS (SELECT 1 FROM chat_turn WHERE task_id=task.id)
+                """,
+                (task,),
+            ).rowcount
+            if changed:
+                db.execute(
+                    """
+                    INSERT INTO run_event(task_id,kind,label,detail)
+                    VALUES (?,'reply_unconfirmed','回复送达未确认',?)
+                    """,
+                    (task, detail),
+                )
+            return changed == 1
 
     def progress(self, task, label, *, detail=None):
         with closing(self.approvals.connect()) as db, db:

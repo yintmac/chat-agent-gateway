@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlencode, urlsplit
 
@@ -25,6 +26,13 @@ DEADLINE_CHANGE = re.compile(
     r"^(?:Finish date|Due date|Date|完成日期|结束日期|截止日期|日期)(?=\s|[:：]|$)",
     re.IGNORECASE,
 )
+
+
+@dataclass(frozen=True)
+class OpenProjectReport:
+    text: str
+    count: int
+    ticket_id: str | None = None
 
 
 def ticket_summary(ticket):
@@ -100,62 +108,155 @@ def personal_notification_request(api, notification):
     )
 
 
+def work_packages(api, filters, *, select=None):
+    params = {
+        "filters": json.dumps(filters),
+        "pageSize": 100,
+        "sortBy": json.dumps([["id", "asc"]]),
+    }
+    if select:
+        params["select"] = select
+    path = f"{TICKET_COLLECTION}?{urlencode(params)}"
+    total = None
+    last_id = 0
+    received = 0
+    while path:
+        if urlsplit(path).path != TICKET_COLLECTION:
+            raise BridgeError("OpenProject 返回了无效的工单分页链接。")
+        page = api.request(path)
+        if total is None:
+            total = page["total"]
+            if type(total) is not int or total < 0:
+                raise BridgeError("OpenProject 返回了无效的工单总数。")
+        elif total != page["total"]:
+            raise BridgeError("OpenProject 工单列表在分页期间发生变动。")
+        items = page["_embedded"]["elements"]
+        for ticket in items:
+            ticket_id = ticket["id"]
+            if type(ticket_id) is not int or ticket_id <= last_id:
+                raise BridgeError("OpenProject 工单分页的顺序有误或包含重复工单。")
+            last_id = ticket_id
+            received += 1
+            yield ticket
+        path = page["_links"].get("nextByOffset", {}).get("href")
+        if path and (not items or received >= total):
+            raise BridgeError("OpenProject 工单分页链接与返回总数不符。")
+    if received != total:
+        raise BridgeError("OpenProject 工单列表不完整。")
+
+
 def assigned_open_tickets(api):
     filters = [
         {"assignee": {"operator": "=", "values": [str(OPENPROJECT_USER_ID)]}},
         {"status": {"operator": "o", "values": []}},
     ]
-    query = urlencode(
-        {
-            "filters": json.dumps(filters),
-            "pageSize": 100,
-            "sortBy": json.dumps([["id", "asc"]]),
-        }
-    )
-    path = f"{TICKET_COLLECTION}?{query}"
     tickets = {}
-    total = None
-    last_id = 0
-    while path:
-        if urlsplit(path).path != TICKET_COLLECTION:
-            raise BridgeError("OpenProject 返回了无效的名下工单分页链接。")
-        page = api.request(path)
-        if total is None:
-            total = page["total"]
-        elif total != page["total"]:
-            raise BridgeError("OpenProject 名下工单列表在分页期间发生变动。")
-        items = page["_embedded"]["elements"]
-        for ticket in items:
-            ticket_id = ticket["id"]
-            assignee = (ticket["_links"].get("assignee") or {}).get("href")
-            if ticket_id <= last_id or assignee != OWN_USER:
-                raise BridgeError("OpenProject 名下工单分页的顺序或负责人不符。")
-            tickets[str(ticket_id)] = ticket
-            last_id = ticket_id
-        path = page["_links"].get("nextByOffset", {}).get("href")
-        if path and not items:
-            raise BridgeError("OpenProject 名下工单分页未能继续。")
-    if len(tickets) != total:
-        raise BridgeError("OpenProject 名下工单列表不完整。")
+    for ticket in work_packages(api, filters):
+        assignee = (ticket["_links"].get("assignee") or {}).get("href")
+        if assignee != OWN_USER:
+            raise BridgeError("OpenProject 名下工单的负责人不符。")
+        tickets[str(ticket["id"])] = ticket
     return tickets
+
+
+def ticket_report_line(ticket):
+    ticket_id = ticket["id"]
+    title = " ".join(ticket["subject"].split())
+    status = " ".join(ticket["_links"]["status"]["title"].split())
+    return f"#{ticket_id} {title} · {status}\n{OPENPROJECT}/work_packages/{ticket_id}"
 
 
 def assigned_open_ticket_report(api):
     try:
         tickets = assigned_open_tickets(api)
         if not tickets:
-            return "OpenProject 当前没有分配给你的未关闭工单。", 0
+            return OpenProjectReport("OpenProject 当前没有分配给你的未关闭工单。", 0)
         lines = [f"OpenProject 当前有 {len(tickets)} 条未关闭工单分配给你。"]
-        for ticket in tickets.values():
-            ticket_id = ticket["id"]
-            title = " ".join(ticket["subject"].split())
-            status = " ".join(ticket["_links"]["status"]["title"].split())
-            lines.append(
-                f"#{ticket_id} {title} · {status}\n{OPENPROJECT}/work_packages/{ticket_id}"
-            )
+        lines.extend(ticket_report_line(ticket) for ticket in tickets.values())
     except (AttributeError, KeyError, TypeError) as error:
         raise BridgeError("OpenProject 返回了无法核对的工单列表。") from error
-    return "\n\n".join(lines), len(tickets)
+    return OpenProjectReport("\n\n".join(lines), len(tickets))
+
+
+def search_ticket_report(api, query):
+    terms = re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+", query.casefold())
+    if not terms:
+        raise BridgeError("请提供要查找的工单标题关键词。")
+    terms = ["生产" if term == "上生产" else term for term in terms]
+    patterns = [
+        re.compile(
+            rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])"
+            if term.isascii()
+            else re.escape(term)
+        )
+        for term in terms
+    ]
+    filters = [{"subject": {"operator": "~", "values": [max(terms, key=len)]}}]
+    try:
+        tickets = [
+            ticket
+            for ticket in work_packages(
+                api,
+                filters,
+                select="total,elements/id,elements/subject,elements/status,nextByOffset",
+            )
+            if all(pattern.search(ticket["subject"].casefold()) for pattern in patterns)
+        ]
+        lines = [ticket_report_line(ticket) for ticket in tickets]
+    except (AttributeError, KeyError, TypeError) as error:
+        raise BridgeError("OpenProject 返回了无法核对的工单列表。") from error
+    if not tickets:
+        return OpenProjectReport(f"OpenProject 没有找到标题匹配「{query}」的工单。", 0)
+    count = len(tickets)
+    return OpenProjectReport(
+        "\n\n".join([f"OpenProject 按标题关键词找到 {count} 条工单。", *lines]),
+        count,
+        str(tickets[0]["id"]) if count == 1 else None,
+    )
+
+
+def ticket_progress_report(api, ticket_id):
+    path = f"{TICKET_COLLECTION}/{ticket_id}"
+    try:
+        ticket = api.request(path)
+        if ticket["id"] != int(ticket_id):
+            raise BridgeError("OpenProject 返回了其他工单。")
+        activities, _ = assigned_activities(api, ticket_id, None)
+
+        links = ticket["_links"]
+        status = links["status"]["title"]
+        assignee = (links.get("assignee") or {}).get("title") or "未分配"
+        updated = datetime.fromisoformat(ticket["updatedAt"]).astimezone()
+        progress = ticket.get("percentageDone")
+        lines = [
+            f"#{ticket_id} {ticket['subject']}",
+            f"状态 {status} · 负责人 {assignee}",
+        ]
+        if progress is not None:
+            lines[1] += f" · 进度 {progress}%"
+        lines.append(f"工单更新于 {updated:%Y-%m-%d %H:%M %Z}")
+        comments = [
+            (datetime.fromisoformat(activity["createdAt"]), activity["id"], comment)
+            for activity in activities.values()
+            if (comment := activity_comment(activity).strip())
+        ]
+        if comments:
+            created, _, comment = max(comments)
+            lines.append(
+                f"\n最新评论（{created.astimezone():%Y-%m-%d %H:%M %Z}）\n{comment}"
+            )
+        else:
+            lines.append("暂无评论。")
+    except BridgeError as error:
+        raise BridgeError(
+            f"查询 OpenProject 工单 #{ticket_id} 失败。{error}"
+        ) from error
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise BridgeError(
+            f"OpenProject 返回的工单 #{ticket_id} 数据无法核对。"
+        ) from error
+    lines.append(f"\n{OPENPROJECT}/work_packages/{ticket_id}/activity")
+    return OpenProjectReport("\n".join(lines), 1, ticket_id)
 
 
 def assigned_activities(api, ticket_id, etag):
