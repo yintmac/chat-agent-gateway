@@ -32,6 +32,9 @@ You can use Lark with an agent without creating a configuration file. To enable 
 | `mattermost.origin`, `mattermost.email` | Optional. Set the HTTPS site and login email before binding a Mattermost session. |
 | `workspace_root` | Optional. Set the directory containing repositories available to Codex, for example `~/projects`. Relative paths resolve from the configuration file's directory. |
 | `workspace_branches` | Optional. Map repository directory names to branches to select worktrees, for example `{"demo-project": "main"}`. |
+| `lark_use_local_codex` | Optional, off by default. Let the paired Lark owner use local CLI tools, Codex user configuration and MCP servers for live tasks. Requires `workspace_root`. |
+
+With `lark_use_local_codex` enabled, live tasks such as checking CloudWatch logs run from `workspace_root` with network access in the Codex workspace sandbox and automatic approval review. The background process uses the installed CLI and the local service account's credentials. Repository-only requests still use the configured worktree, and OpenProject reads still use the gateway's existing integration.
 
 After pairing the Lark bot, run the gateway in a terminal on macOS or Windows. To open the desktop monitor, run the second command in a separate terminal with a Python installation that includes Tk.
 

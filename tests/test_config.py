@@ -59,6 +59,18 @@ class ConfigTests(unittest.TestCase):
             read_settings(self.path)
         self.assertNotIn("user:example", str(caught.exception))
 
+    def test_local_codex_requires_an_explicit_setting_and_workspace(self):
+        for settings in (
+            {"lark_use_local_codex": True},
+            {"lark_use_local_codex": "true", "workspace_root": "projects"},
+        ):
+            with self.subTest(settings=settings):
+                self.write(settings)
+                with self.assertRaisesRegex(ValueError, "lark_use_local_codex"):
+                    read_settings(self.path)
+        self.write({"lark_use_local_codex": True, "workspace_root": "projects"})
+        self.assertIs(read_settings(self.path).lark_use_local_codex, True)
+
     @unittest.skipUnless(sys.platform == "win32", "NTFS ACL test")
     def test_windows_rejects_an_acl_that_allows_everyone_to_read_settings(self):
         import win32con

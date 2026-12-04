@@ -501,6 +501,8 @@ class LarkChannel(ApprovalWorkflow):
             self.dialogs.progress(task_id, label, detail=detail)
 
         if request.get("conversation"):
+            if SETTINGS.lark_use_local_codex:
+                request["use_local_codex"] = True
             instruction = "".join(request["summary"].split()).rstrip("？?。！!")
             if OPEN_TICKETS_QUERY.fullmatch(instruction):
                 if self.op is None:

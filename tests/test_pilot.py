@@ -31,6 +31,7 @@ from chat_agent_gateway.channels.mattermost import (
 )
 
 from chat_agent_gateway.backends.codex import run_codex
+from chat_agent_gateway.config import Settings
 from chat_agent_gateway.workspaces import mentioned_repository, workspace_for
 
 ME = "a" * 26
@@ -522,6 +523,51 @@ class CodexRoutingTests(unittest.TestCase):
                         "action": "ticket_progress",
                         "argument": "123",
                     },
+                }
+            )
+
+    def test_live_request_uses_local_codex_without_repository_evidence(self):
+        request = {
+            **self.request,
+            "summary": "看一下测试环境的服务日志",
+            "conversation": True,
+            "history": lambda: [],
+            "use_local_codex": True,
+        }
+        decision = {
+            "mode": "local",
+            "repository": None,
+            "evidence_file": None,
+            "reason": "需要查询运行日志。",
+            "openproject_read": None,
+        }
+        output = AsyncMock(side_effect=[json.dumps(decision), "已读取日志。"])
+        with (
+            patch(
+                "chat_agent_gateway.backends.codex.repository_catalog",
+                return_value=({}, {}),
+            ),
+            patch(
+                "chat_agent_gateway.backends.codex.SETTINGS",
+                Settings(workspace_root=self.repo),
+            ),
+            patch("chat_agent_gateway.backends.codex.codex_output", output),
+        ):
+            self.assertEqual(asyncio.run(run_codex(request)), ("已读取日志。", False))
+        route, work = output.await_args_list
+        self.assertEqual(route.args[2], "read-only")
+        self.assertIn("checking deployment status, cloud logs", "".join(route.args[0]))
+        self.assertEqual(work.args[1:], (self.repo, None))
+        self.assertIn("use read-only commands", "".join(work.args[0]))
+
+    def test_router_cannot_enable_local_codex_for_a_legacy_request(self):
+        with self.assertRaisesRegex(BridgeError, "当前会话未启用本机 Codex"):
+            self.run_with_decision(
+                {
+                    "mode": "local",
+                    "repository": None,
+                    "evidence_file": None,
+                    "reason": "需要查询运行日志。",
                 }
             )
 

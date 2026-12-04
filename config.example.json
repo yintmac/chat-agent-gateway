@@ -2,5 +2,6 @@
   "openproject": {},
   "mattermost": {},
   "workspace_root": "",
-  "workspace_branches": {}
+  "workspace_branches": {},
+  "lark_use_local_codex": false
 }

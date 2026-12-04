@@ -166,6 +166,17 @@ class CodexStreamTests(unittest.IsolatedAsyncioTestCase):
                         "input", self.path, "read-only", progress=lambda _: None
                     )
 
+    async def test_local_execution_loads_user_config_with_network_and_review(self):
+        self.fixture(
+            "assert '--ignore-user-config' not in sys.argv\n"
+            "assert 'mcp_servers={}' not in sys.argv\n"
+            "assert 'approval_policy=\"never\"' not in sys.argv\n"
+            "assert '--approve-for-me' in sys.argv\n"
+            "assert 'sandbox_workspace_write.network_access=true' in sys.argv\n"
+            "response.write_text('done', encoding='utf-8')\n"
+        )
+        self.assertEqual(await codex_output("input", self.path, None), "done")
+
     async def test_cancellation_reaps_the_process_while_both_pipes_are_active(self):
         self.fixture('print(\'{"type":"turn.started"}\',flush=True)\ntime.sleep(30)\n')
         started = asyncio.Event()

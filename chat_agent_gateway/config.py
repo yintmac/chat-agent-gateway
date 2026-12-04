@@ -30,6 +30,7 @@ class Settings:
     mattermost_email: str = ""
     workspace_root: Path | None = None
     workspace_branches: dict[str, str] = field(default_factory=dict)
+    lark_use_local_codex: bool = False
 
 
 def https_origin(value):
@@ -76,6 +77,7 @@ def read_settings(path=CONFIG_PATH):
     email = mm.get("email", "")
     root = data.get("workspace_root", "")
     branches = data.get("workspace_branches", {})
+    lark_use_local_codex = data.get("lark_use_local_codex", False)
     if owner is not None and (type(owner) is not int or owner <= 0):
         raise ValueError("OpenProject user_id 须为正整数。")
     if not isinstance(key, str):
@@ -98,6 +100,10 @@ def read_settings(path=CONFIG_PATH):
         )
     ):
         raise ValueError("工作区路径或分支配置有误。")
+    if type(lark_use_local_codex) is not bool or (lark_use_local_codex and not root):
+        raise ValueError(
+            "lark_use_local_codex 须为布尔值，启用时须配置 workspace_root。"
+        )
     return Settings(
         openproject_origin=https_origin(op.get("origin", "")),
         openproject_user_id=owner,
@@ -108,6 +114,7 @@ def read_settings(path=CONFIG_PATH):
         if root
         else None,
         workspace_branches=branches,
+        lark_use_local_codex=lark_use_local_codex,
     )
 
 

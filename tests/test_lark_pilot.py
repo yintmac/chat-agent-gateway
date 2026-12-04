@@ -108,6 +108,25 @@ class LarkPilotTest(unittest.TestCase):
         self.approvals.approval_posted(task, POST_ID)
         return task
 
+    def test_local_codex_is_enabled_only_for_paired_owner_conversations(self):
+        with patch.object(
+            pilot, "SETTINGS", replace(pilot.SETTINGS, lark_use_local_codex=True)
+        ):
+            self.pilot.receive_message(
+                direct_message("日志", owner="ou_other", message="other")
+            )
+            self.pilot.receive_message(
+                direct_message("日志", chat_type="group", message="group")
+            )
+            self.pilot.receive_message(direct_message("查看 UAT 日志"))
+            asyncio.run(self.pilot.execute())
+            self.run_job.assert_awaited_once()
+            self.assertIs(self.run_job.await_args.args[0]["use_local_codex"], True)
+
+            legacy = {"source": self.source, "summary": "核对工单"}
+            asyncio.run(self.pilot.run_task(99, legacy))
+            self.assertNotIn("use_local_codex", self.run_job.await_args.args[0])
+
     def test_progress_command_is_private_and_does_not_enqueue_work(self):
         for ignored in (
             direct_message("进度", owner="ou_other"),
