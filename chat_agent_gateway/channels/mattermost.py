@@ -237,15 +237,25 @@ def mm_id(value):
     return value
 
 
-def post(api, channel_id, message, root_id=None):
+def post(api, channel_id, message, root_id=None, *, ai_author_id=None):
     payload = {"channel_id": mm_id(channel_id), "message": message}
     if root_id:
         payload["root_id"] = mm_id(root_id)
-    result = api.request("/api/v4/posts", payload)
+    path = "/api/v4/posts"
+    if ai_author_id:
+        payload["props"] = {"ai_generated_by": mm_id(ai_author_id)}
+        path += "?set_online=false"
+    result = api.request(path, payload)
     if result.get("channel_id") != channel_id or result.get("root_id", "") != (
         root_id or ""
     ):
         raise BridgeError("Mattermost 回执与预期线程不符。")
+    if ai_author_id and (
+        result.get("user_id") != ai_author_id
+        or result.get("props", {}).get("ai_generated_by") != ai_author_id
+        or not result.get("props", {}).get("ai_generated_by_username")
+    ):
+        raise BridgeError("Mattermost 回执中的作者或 AI 标记无法核对。")
     return mm_id(result.get("id"))
 
 

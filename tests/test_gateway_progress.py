@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from chat_agent_gateway.approval import Approvals
-from chat_agent_gateway.backends.codex import codex_output
+from chat_agent_gateway.backends.codex import cli_model_options, codex_output
 from chat_agent_gateway.backends.codex_events import read_events
 from chat_agent_gateway.conversations import Conversations
 from chat_agent_gateway.local import acquire_lock
@@ -176,6 +176,51 @@ class CodexStreamTests(unittest.IsolatedAsyncioTestCase):
             "response.write_text('done', encoding='utf-8')\n"
         )
         self.assertEqual(await codex_output("input", self.path, None), "done")
+
+    async def test_restricted_codex_copies_only_user_model_settings(self):
+        (self.path / "config.toml").write_text(
+            'model = "gpt-6.2-sol"\n'
+            'model_reasoning_effort = "xhigh"\n'
+            'service_tier = "priority"\n'
+            'sandbox_mode = "danger-full-access"\n'
+            '[mcp_servers.private]\ncommand = "private-tool"\n',
+            encoding="utf-8",
+        )
+        self.fixture(
+            "assert '--ignore-user-config' in sys.argv\n"
+            "assert 'mcp_servers={}' in sys.argv\n"
+            "assert 'approval_policy=\"never\"' in sys.argv\n"
+            "assert 'sandbox_workspace_write.network_access=false' in sys.argv\n"
+            "assert sys.argv[sys.argv.index('-s')+1] == 'read-only'\n"
+            "assert 'model=\"gpt-6.2-sol\"' in sys.argv\n"
+            "assert 'model_reasoning_effort=\"xhigh\"' in sys.argv\n"
+            "assert 'service_tier=\"priority\"' in sys.argv\n"
+            "assert all('danger-full-access' not in arg and 'private-tool' not in arg for arg in sys.argv)\n"
+            "response.write_text('done', encoding='utf-8')\n"
+        )
+        with patch.dict("os.environ", {"CODEX_HOME": str(self.path)}):
+            self.assertEqual(
+                await codex_output(
+                    "input", self.path, "read-only", model_options=cli_model_options()
+                ),
+                "done",
+            )
+
+    async def test_codex_exec_receives_original_images_as_separate_arguments(self):
+        images = (self.path / "a b.png", self.path / "another.jpg")
+        for image in images:
+            image.write_bytes(b"fixture bytes")
+        self.fixture(
+            "images = [Path(sys.argv[index+1]) for index, arg in enumerate(sys.argv) if arg == '--image']\n"
+            "assert [image.name for image in images] == ['a b.png', 'another.jpg']\n"
+            "assert all(image.read_bytes() == b'fixture bytes' for image in images)\n"
+            "assert sys.argv[-1] == '-' and sys.stdin.read() == 'image caption'\n"
+            "response.write_text('done', encoding='utf-8')\n"
+        )
+        self.assertEqual(
+            await codex_output("image caption", self.path, "read-only", images=images),
+            "done",
+        )
 
     async def test_cancellation_reaps_the_process_while_both_pipes_are_active(self):
         self.fixture('print(\'{"type":"turn.started"}\',flush=True)\ntime.sleep(30)\n')

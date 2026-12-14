@@ -59,7 +59,9 @@ def snapshot(state, selected=None):
             interrupted=0
             if online
             else sum(counts.get(status, 0) for status in IN_FLIGHT),
-            notices=counts.get("awaiting", 0) + counts.get("notified", 0),
+            notices=counts.get("awaiting", 0)
+            + counts.get("notified", 0)
+            + counts.get("awaiting_dialog_choice", 0),
         )
         if not db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_event'"
@@ -68,9 +70,13 @@ def snapshot(state, selected=None):
         tasks = db.execute(
             f"""
             SELECT {TASK_COLUMNS}
-            FROM task WHERE status IN ('approved','running','ready','sending','sent','reply_unconfirmed')
+            FROM task WHERE status IN (
+                'approved','running','ready','sending','sent','reply_unconfirmed',
+                'dialog_choice_ready','awaiting_dialog_choice'
+            )
             ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'sending' THEN 1 WHEN 'ready' THEN 2
-                     WHEN 'approved' THEN 3 ELSE 4 END,
+                     WHEN 'approved' THEN 3 WHEN 'dialog_choice_ready' THEN 4
+                     WHEN 'awaiting_dialog_choice' THEN 4 ELSE 5 END,
                      CASE WHEN status='approved' THEN id END, id DESC LIMIT ?
         """,
             (MAX_TASKS,),
@@ -120,6 +126,8 @@ def status_text(task, online):
         "sending": "正在回传",
         "sent": "已回复",
         "reply_unconfirmed": "回复送达未确认",
+        "dialog_choice_ready": "等待发送会话选择卡",
+        "awaiting_dialog_choice": "等待你选择会话",
     }[state]
 
 

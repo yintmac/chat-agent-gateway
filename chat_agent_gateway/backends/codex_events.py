@@ -190,7 +190,7 @@ def progress_step(event, directory):
     return None
 
 
-async def read_events(stream, progress, *, directory=None):
+async def read_events(stream, progress, *, directory=None, on_session=None):
     # Some command-completion events contain large output blobs. The final
     # response is written independently by Codex; never buffer an unbounded line.
     line = bytearray()
@@ -201,12 +201,15 @@ async def read_events(stream, progress, *, directory=None):
             step = ("已收到大型执行事件，详情未展示", None)
         elif line.strip():
             try:
-                step = progress_step(json.loads(line), directory)
-            except (ValueError, AttributeError, TypeError):
+                event = json.loads(line)
+                if on_session is not None and event.get("type") == "thread.started":
+                    on_session(event["thread_id"])
+                step = progress_step(event, directory)
+            except (ValueError, AttributeError, TypeError, KeyError):
                 raise BridgeError("无法识别 Codex 返回的进度数据。") from None
         else:
             return
-        if step:
+        if step and progress is not None:
             label, detail = step
             if detail:
                 progress(label, detail=detail)
@@ -214,7 +217,7 @@ async def read_events(stream, progress, *, directory=None):
                 progress(label)
 
     while chunk := await stream.read(65536):
-        if progress is None:
+        if progress is None and on_session is None:
             continue
         parts = chunk.split(b"\n")
         for index, part in enumerate(parts):

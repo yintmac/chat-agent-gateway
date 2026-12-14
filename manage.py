@@ -47,6 +47,9 @@ def launchctl(*args: str | Path) -> None:
 def configuration() -> bytes:
     python = PROJECT_DIR / ".venv/bin/python"
     arguments = [
+        "/usr/bin/caffeinate",
+        "-i",
+        "-s",
         str(python),
         "-u",
         "-m",
@@ -91,6 +94,8 @@ def configuration() -> bytes:
             "ProgramArguments": arguments,
             "WorkingDirectory": str(PROJECT_DIR),
             "RunAtLoad": True,
+            "KeepAlive": {"SuccessfulExit": False},
+            "ThrottleInterval": 15,
             "EnvironmentVariables": {
                 "HOME": str(Path.home()),
                 "CHAT_AGENT_GATEWAY_CONFIG": str(CONFIG_PATH),
@@ -117,6 +122,24 @@ def idle_queue() -> Iterator[None]:
         ).fetchone()
         if task:
             raise RuntimeError(f"任务 {task[0]} 处于 {task[1]}，暂时不能停服。")
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='mattermost_receipt' AND type='table'"
+        ).fetchone():
+            reaction = db.execute(
+                "SELECT task_id FROM mattermost_receipt WHERE state='sending' LIMIT 1"
+            ).fetchone()
+            if reaction:
+                raise RuntimeError(f"任务 {reaction[0]} 正在标记收到，暂时不能停服。")
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='lark_openproject_write' AND type='table'"
+        ).fetchone():
+            writing = db.execute(
+                "SELECT task_id FROM lark_openproject_write WHERE state='sending' LIMIT 1"
+            ).fetchone()
+            if writing:
+                raise RuntimeError(
+                    f"任务 {writing[0]} 正在更新 OpenProject，暂时不能停服。"
+                )
         yield
 
 

@@ -58,11 +58,11 @@ class Api:
         self.authorization = authorization
         self.opener = build_opener(NoRedirect)
 
-    def request(self, path, body=None):
-        payload, _ = self.request_with_headers(path, body)
+    def request(self, path, body=None, *, method=None):
+        payload, _ = self.request_with_headers(path, body, method=method)
         return payload
 
-    def request_with_headers(self, path, body=None, *, extra_headers=None):
+    def request_with_headers(self, path, body=None, *, extra_headers=None, method=None):
         relative = urlsplit(path)
         if relative.scheme or relative.netloc or not relative.path.startswith("/api/"):
             raise BridgeError("API returned an unexpected link")
@@ -75,7 +75,7 @@ class Api:
         if extra_headers:
             headers.update(extra_headers)
         data = None if body is None else json.dumps(body).encode()
-        request = Request(self.origin + path, headers=headers, data=data)
+        request = Request(self.origin + path, headers=headers, data=data, method=method)
         try:
             with self.opener.open(request, timeout=15) as response:
                 return json.load(response), response.headers

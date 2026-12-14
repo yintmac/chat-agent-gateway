@@ -50,6 +50,9 @@ class ServiceManagementTests(unittest.TestCase):
         self.assertEqual(
             plist["ProgramArguments"],
             [
+                "/usr/bin/caffeinate",
+                "-i",
+                "-s",
                 str(PROJECT_DIR / ".venv/bin/python"),
                 "-u",
                 "-m",

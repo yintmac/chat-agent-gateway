@@ -14,11 +14,12 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTr
 from lark_oapi.ws import client as lark_ws
 
 from chat_agent_gateway.channels import lark as pilot
+from chat_agent_gateway.channels import lark_mattermost
 from chat_agent_gateway.backends import codex
 from chat_agent_gateway.openproject_watch import OpenProjectReport
 from chat_agent_gateway.approval import Approvals, Reply, Request
 from chat_agent_gateway.channels import lark_progress
-from chat_agent_gateway.channels.mattermost_watch import enqueue_notification
+from chat_agent_gateway.channels.mattermost_watch import catch_up, enqueue_notification
 from chat_agent_gateway.notify import (
     MATTERMOST,
     OPENPROJECT,
@@ -39,13 +40,22 @@ def close_test_websocket_loop():
         lark_ws.loop.close()
 
 
-def callback(action, *, owner=OWNER, post_id=POST_ID, diagnostic=""):
+def callback(
+    action, *, owner=OWNER, post_id=POST_ID, diagnostic="", version=None, body=None
+):
     return P2CardActionTrigger(
         {
             "event": {
                 "operator": {"open_id": owner},
                 "context": {"open_message_id": post_id},
-                "action": {"value": {"decision": action, "diagnostic": diagnostic}},
+                "action": {
+                    "value": {
+                        "decision": action,
+                        "diagnostic": diagnostic,
+                        "version": version,
+                    },
+                    "form_value": {"body": body},
+                },
             }
         }
     )
@@ -200,6 +210,97 @@ class LarkPilotTest(unittest.TestCase):
         for number in (10, 20):
             self.assertIn(f"#{number} Ticket {number} · In progress", text)
             self.assertIn(f"{OPENPROJECT}/work_packages/{number}", text)
+
+    def test_short_query_runs_while_regular_task_is_waiting(self):
+        self.pilot.receive_message(direct_message("核对仓库", message="om_main"))
+        (main,) = self.approvals.tasks_in("approved")
+        self.approvals.claim(main)
+        self.op.request.return_value = {
+            "total": 0,
+            "_links": {},
+            "_embedded": {"elements": []},
+        }
+        self.pilot.receive_message(direct_message("我的工单", message="om_quick"))
+        asyncio.run(self.pilot.execute(quick=True))
+        self.pilot.deliver()
+        self.assertEqual(self.approvals.tasks_in("running"), [main])
+        self.assertEqual(self.messages.reply.call_args.args[0], "om_quick")
+        self.run_job.assert_not_called()
+
+    def test_task_detail_can_cancel_a_queued_task(self):
+        self.pilot.receive_message(direct_message("核对仓库", message="om_main"))
+        (task,) = self.approvals.tasks_in("approved")
+        self.pilot.receive_message(
+            direct_message(f"任务 #{task}", message="om_details")
+        )
+        self.pilot.deliver()
+        card = self.messages.send.call_args.args[1]
+        self.assertIn("取消排队", json.dumps(card, ensure_ascii=False))
+        self.pilot.receive(callback("取消排队", post_id=POST_ID))
+        asyncio.run(self.pilot.execute())
+        self.assertEqual(self.approvals.tasks_in("cancelled"), [task])
+        self.run_job.assert_not_called()
+
+    def test_openproject_comment_waits_for_approval_and_posts_once(self):
+        self.op.request.side_effect = [
+            {"id": 123, "subject": "审核测试"},
+            {"id": 456, "comment": {"raw": "已核对。"}},
+        ]
+        self.messages.reply_card.return_value = "om_op_plan"
+        self.pilot.receive_message(
+            direct_message("给工单 #123 评论：已核对。", message="om_write")
+        )
+        asyncio.run(self.pilot.execute())
+        self.pilot.deliver()
+        self.op.request.assert_called_once_with("/api/v3/work_packages/123")
+        card = self.messages.reply_card.call_args.args[1]
+        self.assertIn("批准工单更新", json.dumps(card, ensure_ascii=False))
+        self.pilot.receive(
+            callback("批准工单更新", post_id="om_op_plan", owner="ou_other")
+        )
+        self.pilot.deliver()
+        self.assertEqual(self.op.request.call_count, 1)
+        self.pilot.receive(callback("批准工单更新", post_id="om_op_plan"))
+        self.pilot.receive(callback("批准工单更新", post_id="om_op_plan"))
+        self.pilot.deliver()
+        self.pilot.deliver()
+        self.assertEqual(
+            self.op.request.call_args_list,
+            [
+                call("/api/v3/work_packages/123"),
+                call(
+                    "/api/v3/work_packages/123/activities",
+                    {"comment": {"raw": "已核对。"}},
+                ),
+            ],
+        )
+        self.run_job.assert_not_awaited()
+
+    def test_openproject_status_uses_the_version_shown_at_approval(self):
+        self.op.request.side_effect = [
+            {
+                "id": 123,
+                "subject": "审核测试",
+                "lockVersion": 4,
+                "_links": {"status": {"href": "/api/v3/statuses/1", "title": "新建"}},
+            },
+            {"_embedded": {"elements": [{"name": "已解决", "id": 2}]}},
+            {"id": 123, "_links": {"status": {"href": "/api/v3/statuses/2"}}},
+        ]
+        self.messages.reply_card.return_value = "om_op_plan"
+        self.pilot.receive_message(
+            direct_message("把工单 #123 的状态改为「已解决」", message="om_write")
+        )
+        asyncio.run(self.pilot.execute())
+        self.pilot.deliver()
+        self.assertEqual(self.op.request.call_count, 2)
+        self.pilot.receive(callback("批准工单更新", post_id="om_op_plan"))
+        self.pilot.deliver()
+        self.op.request.assert_called_with(
+            "/api/v3/work_packages/123",
+            {"lockVersion": 4, "_links": {"status": {"href": "/api/v3/statuses/2"}}},
+            method="PATCH",
+        )
 
     def test_openproject_query_failure_returns_an_error_without_codex(self):
         self.op.request.side_effect = BridgeError("OpenProject 请求超时")
@@ -975,6 +1076,710 @@ class LarkPilotTest(unittest.TestCase):
         asyncio.run(self.pilot.execute())
         self.op.request.assert_not_called()
         self.assertEqual(self.run_job.call_args.args[0]["reference"], request.summary)
+
+    def mattermost_task_notice(self):
+        request = Request(
+            f"mm:{'b' * 26}",
+            f"mm:{'b' * 26}",
+            f"{MATTERMOST}/_redirect/pl/{'b' * 26}",
+            "@operator 帮我核对发布文档",
+            "d" * 26,
+            "r" * 26,
+        )
+        enqueue_notification(
+            {
+                "event": "posted",
+                "data": {
+                    "post": json.dumps(
+                        {
+                            "id": "b" * 26,
+                            "user_id": "c" * 26,
+                            "channel_id": request.channel_id,
+                            "root_id": request.root_id,
+                            "message": request.summary,
+                        }
+                    ),
+                    "mentions": json.dumps(["a" * 26]),
+                },
+            },
+            {"id": "a" * 26, "username": "operator"},
+            self.approvals,
+        )
+        (task,) = self.approvals.tasks_in("queued")
+        self.pilot.deliver()
+        return task, request
+
+    def test_mattermost_small_talk_and_fyi_only_send_reminders(self):
+        owner, sender = "a" * 26, "c" * 26
+        samples = (
+            ("d", "D", "早上好，周末玩得怎么样？"),
+            ("e", "D", "构建跑完了，给你同步一下。"),
+            ("f", "P", "@someone 请核对构建日志，@operator FYI。"),
+        )
+        self.messages.send.side_effect = [f"om_notice_{key}" for key, _, _ in samples]
+        for key, channel_type, body in samples:
+            enqueue_notification(
+                {
+                    "event": "posted",
+                    "data": {
+                        "post": json.dumps(
+                            {
+                                "id": key * 26,
+                                "user_id": sender,
+                                "channel_id": "m" * 26,
+                                "message": body,
+                            }
+                        ),
+                        "mentions": json.dumps([owner]),
+                        "channel_type": channel_type,
+                        "channel_name": f"{owner}__{sender}",
+                    },
+                },
+                {"id": owner, "username": "operator"},
+                self.approvals,
+            )
+        self.pilot.deliver()
+        self.assertEqual(self.messages.send.call_count, len(samples))
+        for (key, _, _), delivery in zip(
+            samples, self.messages.send.call_args_list, strict=True
+        ):
+            actions = delivery.args[1]["elements"][-1]["actions"]
+            self.assertEqual(
+                [button["text"]["content"] for button in actions], ["看原消息"]
+            )
+            response = self.pilot.receive(
+                callback("开始处理", post_id=f"om_notice_{key}")
+            )
+            self.assertEqual(response.toast.type, "warning")
+        asyncio.run(self.pilot.execute())
+        self.run_job.assert_not_awaited()
+
+    def test_mattermost_card_runs_once_and_publishes_only_the_approved_draft(self):
+        task, request = self.mattermost_task_notice()
+        notice = self.messages.send.call_args.args[1]
+        self.assertEqual(
+            notice["elements"][-1]["actions"][0]["value"], {"decision": "开始处理"}
+        )
+        self.assertEqual(
+            self.pilot.receive(callback("开始处理", owner="ou_other")).toast.type,
+            "warning",
+        )
+        self.assertEqual(self.pilot.receive(callback("开始处理")).toast.type, "success")
+        self.assertEqual(self.pilot.receive(callback("开始处理")).toast.type, "warning")
+        mm = Mock()
+        author = "a" * 26
+        reply = "p" * 26
+        account = {
+            "id": author,
+            "username": "operator",
+            "email": "operator@example.com",
+        }
+        original = {
+            "id": "b" * 26,
+            "channel_id": request.channel_id,
+            "root_id": request.root_id,
+            "message": request.summary,
+        }
+        sent = {
+            "id": reply,
+            "channel_id": request.channel_id,
+            "root_id": request.root_id,
+            "user_id": author,
+            "props": {
+                "ai_generated_by": author,
+                "ai_generated_by_username": "operator",
+            },
+        }
+        mm.request.side_effect = [account, original, account, original, sent]
+        with (
+            patch.object(lark_mattermost, "Api", return_value=mm),
+            patch.object(lark_mattermost, "stored_token", return_value="fixture"),
+            patch.object(
+                pilot, "SETTINGS", replace(pilot.SETTINGS, lark_use_local_codex=True)
+            ),
+        ):
+            asyncio.run(self.pilot.execute())
+            self.pilot.deliver()
+            self.assertEqual(
+                mm.request.call_args_list,
+                [call("/api/v4/users/me"), call(f"/api/v4/posts/{'b' * 26}")],
+            )
+            self.run_job.assert_awaited_once()
+            run_request = self.run_job.await_args.args[0]
+            self.assertEqual(run_request["reference"], request.summary)
+            self.assertIn("@operator", run_request["summary"])
+            self.assertNotIn("use_local_codex", run_request)
+            draft = self.messages.send.call_args.args[1]
+            self.assertEqual(draft["elements"][0]["text"]["content"], "🤖 已核对。")
+            actions = draft["elements"][-1]["actions"]
+            self.assertEqual(
+                [button["text"]["content"] for button in actions],
+                ["批准发送", "取消", "修改正文", "完全自己编辑", "看原消息"],
+            )
+            version = actions[0]["value"]["version"]
+            for rejected in (
+                callback("批准发送", version=version),
+                callback(
+                    "批准发送", owner="ou_other", post_id="om_result", version=version
+                ),
+            ):
+                self.assertEqual(self.pilot.receive(rejected).toast.type, "warning")
+
+            def act(action, **kwargs):
+                return self.pilot.receive(
+                    callback(action, post_id="om_result", **kwargs)
+                )
+
+            editor = act("修改正文", version=version).card.data
+            self.assertEqual(
+                editor["elements"][0]["elements"][0]["default_value"], "已核对。"
+            )
+            self.assertEqual(
+                act("保存正文", version=version, body="  ").toast.type, "warning"
+            )
+            revised = act("保存正文", version=version, body="修改后的草稿。").card.data
+            revised_version = revised["elements"][-1]["actions"][0]["value"]["version"]
+            editor = act("完全自己编辑", version=revised_version).card.data
+            self.assertEqual(editor["elements"][0]["elements"][0]["default_value"], "")
+            final = act(
+                "保存正文", version=revised_version, body="我编辑的正文。"
+            ).card.data
+            self.assertEqual(
+                final["elements"][0]["text"]["content"], "🤖 我编辑的正文。"
+            )
+            self.assertEqual(act("批准发送", version=version).toast.type, "warning")
+            self.pilot.deliver()
+            self.assertEqual(mm.request.call_count, 2)
+            final_version = final["elements"][-1]["actions"][0]["value"]["version"]
+            for _ in range(2):
+                self.assertEqual(
+                    act("批准发送", version=final_version).toast.type, "success"
+                )
+            self.pilot.deliver()
+            self.pilot.deliver()
+        self.assertEqual(mm.request.call_count, 5)
+        mm.request.assert_called_with(
+            "/api/v4/posts?set_online=false",
+            {
+                "channel_id": request.channel_id,
+                "root_id": request.root_id,
+                "message": "🤖 我编辑的正文。",
+                "props": {"ai_generated_by": author},
+            },
+        )
+        receipt = [
+            call.args[1]
+            for call in self.messages.update_card.call_args_list
+            if call.args[0] == "om_result"
+        ][-1]
+        self.assertEqual(
+            receipt["elements"][-1]["actions"][0]["url"],
+            f"{MATTERMOST}/_redirect/pl/{reply}",
+        )
+        self.assertEqual(self.approvals.tasks_in("sent"), [task])
+
+    def test_mattermost_notice_can_start_after_a_quoted_clarification(self):
+        task, _ = self.mattermost_task_notice()
+        self.pilot.receive_message(
+            direct_message("只核对第二节", message="om_scope", parent=POST_ID)
+        )
+        self.assertIn(task, self.approvals.tasks_in("discussed"))
+        self.assertEqual(self.pilot.receive(callback("开始处理")).toast.type, "success")
+        self.assertIn(task, self.approvals.tasks_in("approved"))
+        self.assertEqual(
+            [turn["user"] for turn in self.pilot.dialogs.notice_history(task)],
+            ["只核对第二节"],
+        )
+
+    def test_only_reply_uses_an_empty_editor_and_sends_only_after_approval(self):
+        _, request = self.mattermost_task_notice()
+        self.assertEqual(self.pilot.receive(callback("只回复")).toast.type, "success")
+        self.assertEqual(self.pilot.receive(callback("只回复")).toast.type, "warning")
+        asyncio.run(self.pilot.execute())
+        self.run_job.assert_not_awaited()
+        self.pilot.deliver()
+        card = self.messages.send.call_args.args[1]
+        self.assertEqual(card["elements"][0]["elements"][0]["default_value"], "")
+        text = "第二节已核对完成。"
+        edited = self.pilot.receive(
+            callback(
+                "保存正文",
+                post_id="om_result",
+                version=lark_mattermost.draft_version(""),
+                body=text,
+            )
+        ).card.data
+        self.assertEqual(edited["elements"][0]["text"]["content"], text)
+        with patch.object(pilot, "post", return_value="p" * 26) as send:
+            self.pilot.deliver()
+            send.assert_not_called()
+            mm = Mock()
+            with patch.object(
+                pilot, "verified_thread", return_value=(mm, {"id": "a" * 26})
+            ):
+                self.pilot.receive(
+                    callback(
+                        "批准发送",
+                        post_id="om_result",
+                        version=lark_mattermost.draft_version(text),
+                    )
+                )
+                self.pilot.deliver()
+                self.pilot.deliver()
+            send.assert_called_once_with(
+                mm, request.channel_id, text, request.root_id, ai_author_id=None
+            )
+        self.assertIn(
+            "已回复 Mattermost",
+            json.dumps(self.messages.update_card.call_args.args[1], ensure_ascii=False),
+        )
+
+    def test_receipt_reacts_to_the_verified_source_once(self):
+        _, request = self.mattermost_task_notice()
+        author, post_id = "a" * 26, "b" * 26
+        reaction = {"user_id": author, "post_id": post_id, "emoji_name": "eyes"}
+        mm = Mock()
+        mm.request.side_effect = [[], reaction]
+        self.assertEqual(
+            self.pilot.receive(callback("标记收到", owner="ou_other")).toast.type,
+            "warning",
+        )
+        self.pilot.receive(callback("标记收到"))
+        self.pilot.receive(callback("标记收到"))
+        with patch.object(
+            lark_mattermost, "verified_thread", return_value=(mm, {"id": author})
+        ) as verify:
+            self.pilot.deliver()
+            self.pilot.receive(callback("标记收到"))
+            self.pilot.deliver()
+        self.run_job.assert_not_awaited()
+        self.assertEqual(verify.call_args.args[0]["root_id"], request.root_id)
+        self.assertEqual(
+            mm.request.call_args_list,
+            [
+                call(f"/api/v4/posts/{post_id}/reactions"),
+                call("/api/v4/reactions", reaction),
+            ],
+        )
+        self.assertIn(
+            "👀 已标记收到",
+            json.dumps(self.messages.update_card.call_args.args[1], ensure_ascii=False),
+        )
+
+    def test_mattermost_catchup_reads_every_page_and_keeps_checkpoint_on_failure(self):
+        owner, author, channel = "a" * 26, "b" * 26, "c" * 26
+        person = {"id": owner, "username": "operator"}
+        checkpoint = self.path / "mm-sync.json"
+        mm = Mock()
+        mm.request_with_headers.return_value = (
+            [{"id": channel, "type": "O", "last_post_at": 1950}],
+            {"Date": "Thu, 01 Jan 1970 00:00:02 GMT"},
+        )
+
+        def page(letter, created, text):
+            post = letter * 26
+            return {
+                "order": [post],
+                "posts": {
+                    post: {
+                        "id": post,
+                        "channel_id": channel,
+                        "user_id": author,
+                        "create_at": created,
+                        "message": text,
+                    }
+                },
+            }
+
+        write_state(checkpoint, {"owner": owner, "through": 1000})
+        mm.request.side_effect = [
+            page("d", 1950, "@operator 请核对发布文档"),
+            page("e", 1700, "@operator 请检查服务日志"),
+            page("f", 900, "@operator 早于检查点的消息"),
+        ]
+        catch_up(mm, person, self.approvals, checkpoint)
+        self.assertEqual(len(self.approvals.tasks_in("queued")), 2)
+        self.assertEqual(mm.request.call_count, 3)
+        self.assertIn(f"before={'d' * 26}", mm.request.call_args_list[1].args[0])
+        self.assertEqual(json.loads(checkpoint.read_text())["through"], 1999)
+        write_state(checkpoint, {"owner": owner, "through": 1000})
+        mm.request.side_effect = [
+            page("d", 1950, "@operator 请核对发布文档"),
+            BridgeError("timeout"),
+        ]
+        with self.assertRaisesRegex(BridgeError, "timeout"):
+            catch_up(mm, person, self.approvals, checkpoint)
+        self.assertEqual(json.loads(checkpoint.read_text())["through"], 1000)
+        self.assertEqual(len(self.approvals.tasks_in("queued")), 2)
+
+    def test_gateway_recovery_reports_interrupted_work_without_rerunning_or_resending(
+        self,
+    ):
+        self.pilot.receive_message(direct_message("第一条任务", message="om_running"))
+        self.pilot.receive_message(direct_message("第二条任务", message="om_sending"))
+        running, sending = self.approvals.tasks_in("approved")
+        self.approvals.claim(running)
+        self.approvals.claim(sending)
+        self.approvals.finish(sending, "待发送的结果", blocked=False)
+        self.approvals.start_result(sending)
+
+        self.pilot.dialogs.recover_tasks()
+        self.pilot.dialogs.recover_tasks()
+        asyncio.run(self.pilot.execute())
+        self.pilot.deliver()
+        self.run_job.assert_not_awaited()
+        self.messages.reply.assert_called_once_with(
+            "om_running", "任务执行期间网关中断。请核对已经完成的步骤，再补充要求继续。"
+        )
+        self.assertEqual(self.approvals.tasks_in("reply_unconfirmed"), [sending])
+
+    def request_conversation_choice(self):
+        self.pilot.receive_message(direct_message("排查 A 服务报错", message="om_a"))
+        asyncio.run(self.pilot.execute())
+        self.pilot.deliver()
+        self.messages.reply.reset_mock()
+        self.pilot.receive_message(direct_message("整理下个月的排班", message="om_b"))
+        self.run_job.side_effect = codex.run_codex
+        decision = {
+            "mode": "choose_dialog",
+            "repository": None,
+            "evidence_file": None,
+            "openproject_read": None,
+            "reason": "排班是另一件事。",
+        }
+        with (
+            patch.object(codex, "repository_catalog", return_value=({}, {})),
+            patch.object(
+                codex, "codex_output", new=AsyncMock(return_value=json.dumps(decision))
+            ) as output,
+        ):
+            asyncio.run(self.pilot.execute())
+        output.assert_awaited_once()
+        self.assertIn("排查 A 服务报错", "".join(output.call_args.args[0]))
+        self.run_job.side_effect = None
+        self.run_job.reset_mock()
+        (task,) = self.approvals.tasks_in("dialog_choice_ready")
+        self.messages.reply_card.return_value = "om_choice"
+        return task
+
+    def test_dialog_choice_card_starts_one_new_conversation_after_owner_click(self):
+        task = self.request_conversation_choice()
+        self.pilot.deliver()
+        self.pilot.deliver()
+        self.messages.reply_card.assert_called_once()
+        target, card = self.messages.reply_card.call_args.args
+        self.assertEqual(target, "om_b")
+        self.assertEqual(
+            [action["text"]["content"] for action in card["elements"][-1]["actions"]],
+            ["新开会话", "继续当前会话"],
+        )
+        asyncio.run(self.pilot.execute())
+        self.run_job.assert_not_awaited()
+        self.messages.reply.assert_not_called()
+        other = callback("新开会话", owner="ou_other", post_id="om_choice")
+        self.assertEqual(self.pilot.receive(other).toast.type, "warning")
+        self.assertEqual(self.approvals.tasks_in("awaiting_dialog_choice"), [task])
+
+        restarted = pilot.LarkChannel(
+            self.op,
+            self.messages,
+            self.approvals,
+            self.path / "cursor",
+            run_job=self.run_job,
+        )
+        result = restarted.receive(callback("新开会话", post_id="om_choice"))
+        self.assertIn("已选定", result.card.data["header"]["title"]["content"])
+        duplicate = restarted.receive(callback("继续当前会话", post_id="om_choice"))
+        self.assertEqual(duplicate.toast.type, "warning")
+        asyncio.run(restarted.execute())
+        self.run_job.assert_awaited_once()
+        request = self.run_job.await_args.args[0]
+        self.assertEqual(request["summary"], "整理下个月的排班")
+        self.assertEqual(list(request["history"]()), [])
+        self.assertNotIn("assess_dialog", request)
+
+        restarted.receive_message(
+            direct_message("先看 A 的错误日志", message="om_a_follow", parent="om_a")
+        )
+        asyncio.run(restarted.execute())
+        follow = self.run_job.await_args.args[0]
+        self.assertNotIn("assess_dialog", follow)
+        self.assertEqual(
+            [turn["user"] for turn in follow["history"]()], ["排查 A 服务报错"]
+        )
+
+    def test_continue_dialog_button_preserves_original_history(self):
+        self.request_conversation_choice()
+        self.pilot.deliver()
+        self.pilot.receive(callback("继续当前会话", post_id="om_choice"))
+        asyncio.run(self.pilot.execute())
+        self.run_job.assert_awaited_once()
+        request = self.run_job.await_args.args[0]
+        self.assertNotIn("assess_dialog", request)
+        self.assertEqual(
+            [turn["user"] for turn in request["history"]()], ["排查 A 服务报错"]
+        )
+
+    def test_explicit_new_task_does_not_inherit_the_current_conversation(self):
+        for message, text in (
+            ("om_a", "排查 A 服务报错"),
+            ("om_b", "新任务：整理排班"),
+        ):
+            self.pilot.receive_message(direct_message(text, message=message))
+        asyncio.run(self.pilot.execute())
+        request = self.run_job.await_args.args[0]
+        self.assertEqual(request["summary"], "整理排班")
+        self.assertNotIn("assess_dialog", request)
+        self.assertEqual(list(request["history"]()), [])
+
+    def test_interrupted_dialog_card_delivery_never_starts_the_original_task(self):
+        task = self.request_conversation_choice()
+        self.assertIsNotNone(self.pilot.dialogs.start_dialog_choice(task))
+        self.pilot.dialogs.recover_dialog_choices()
+        asyncio.run(self.pilot.execute())
+        self.pilot.deliver()
+        self.run_job.assert_not_awaited()
+        self.messages.reply_card.assert_not_called()
+        self.assertEqual(self.approvals.tasks_in("reply_unconfirmed"), [task])
+
+    def test_analysis_uses_the_cli_model_and_returns_the_answer_not_the_route(self):
+        self.pilot.receive_message(
+            direct_message("帮我解释一下这两个概念的区别", message="om_question")
+        )
+        self.run_job.side_effect = codex.run_codex
+        options = ("-c", 'model_reasoning_effort="xhigh"')
+        selection = {
+            "mode": "analysis",
+            "repository": None,
+            "evidence_file": None,
+            "openproject_read": None,
+            "reason": "概念解释",
+        }
+        with (
+            patch.object(codex, "repository_catalog", return_value=({}, {})),
+            patch.object(codex, "cli_model_options", return_value=options) as model,
+            patch.object(
+                codex,
+                "codex_output",
+                new=AsyncMock(
+                    side_effect=[json.dumps(selection), "这是对该问题的解释。"]
+                ),
+            ) as output,
+        ):
+            asyncio.run(self.pilot.execute())
+        self.pilot.deliver()
+        model.assert_called_once_with()
+        routing, answering = output.await_args_list
+        self.assertEqual(routing.kwargs["model_options"], options)
+        self.assertEqual(answering.kwargs["model_options"], options)
+        self.assertEqual(answering.args[2], "read-only")
+        self.assertIn("帮我解释一下这两个概念的区别", "".join(answering.args[0]))
+        self.messages.reply.assert_called_once_with(
+            "om_question", "这是对该问题的解释。"
+        )
+
+    def test_natural_language_self_test_delivers_one_card_without_sending_to_mm(self):
+        message = direct_message(
+            "我的意思是测试一下发送一条私信到MM", message="om_test_mm"
+        )
+        self.pilot.receive_message(message)
+        self.pilot.receive_message(message)
+        self.run_job.side_effect = codex.run_codex
+        body = "这是一条 Mattermost 私信发送测试。"
+        selection = {
+            "mode": "mattermost_self_draft",
+            "repository": None,
+            "evidence_file": None,
+            "openproject_read": None,
+            "reason": body,
+        }
+        with (
+            patch.object(codex, "repository_catalog", return_value=({}, {})),
+            patch.object(
+                codex, "codex_output", new=AsyncMock(return_value=json.dumps(selection))
+            ) as output,
+            patch.object(pilot, "verified_self_chat") as verify,
+        ):
+            asyncio.run(self.pilot.execute())
+            self.pilot.deliver()
+            self.pilot.deliver()
+        output.assert_awaited_once()
+        self.assertIn(
+            "run a direct-message send test", "".join(output.call_args.args[0])
+        )
+        self.messages.reply.assert_not_called()
+        self.messages.send.assert_called_once()
+        kind, card = self.messages.send.call_args.args
+        self.assertEqual(kind, "interactive")
+        self.assertEqual(card["header"]["title"]["content"], "Mattermost 私信草稿")
+        self.assertEqual(card["elements"][0]["text"]["content"], f"🤖 {body}")
+        verify.assert_not_called()
+        (task,) = self.approvals.tasks_in("sent")
+        self.assertEqual(self.pilot.dialogs.reply_target(task), "om_test_mm")
+        self.assertEqual(self.pilot.mattermost_replies.draft(task), ("", 0, 0))
+
+    def test_owner_can_approve_an_edited_mattermost_self_message_once(self):
+        command = "发送 Mattermost 私信给自己：测试消息"
+        self.messages.send.side_effect = ["om_result"]
+        self.pilot.receive_message(direct_message(command, owner="ou_other"))
+        self.pilot.receive_message(direct_message(command, chat_type="group"))
+        self.pilot.deliver()
+        self.messages.send.assert_not_called()
+        message = direct_message(command)
+        self.pilot.receive_message(message)
+        self.pilot.receive_message(message)
+        author, channel, sent_id = "a" * 26, "c" * 26, "p" * 26
+        mm = Mock()
+        mm.request.side_effect = [
+            {"id": author, "email": "operator@example.com"},
+            {"id": channel, "type": "D", "name": f"{author}__{author}"},
+            {
+                "id": sent_id,
+                "channel_id": channel,
+                "user_id": author,
+                "props": {
+                    "ai_generated_by": author,
+                    "ai_generated_by_username": "operator",
+                },
+            },
+        ]
+        with (
+            patch.object(lark_mattermost, "Api", return_value=mm),
+            patch.object(lark_mattermost, "stored_token", return_value="fixture"),
+        ):
+            asyncio.run(self.pilot.execute())
+            self.run_job.assert_not_awaited()
+            self.pilot.deliver()
+            self.messages.send.assert_called_once()
+            draft = self.messages.send.call_args.args[1]
+            actions = draft["elements"][-1]["actions"]
+            self.assertEqual(
+                [button["text"]["content"] for button in actions],
+                ["批准发送", "取消", "修改正文", "完全自己编辑"],
+            )
+            self.assertEqual(draft["elements"][0]["text"]["content"], "🤖 测试消息")
+            self.assertIn("Mattermost 自聊", json.dumps(draft, ensure_ascii=False))
+            version = actions[0]["value"]["version"]
+
+            def act(action, version, **kwargs):
+                return self.pilot.receive(
+                    callback(action, post_id="om_result", version=version, **kwargs)
+                )
+
+            self.assertEqual(
+                act("批准发送", version, owner="ou_other").toast.type, "warning"
+            )
+            act("完全自己编辑", version)
+            revised = act("保存正文", version, body="新正文").card.data
+            self.assertEqual(revised["elements"][0]["text"]["content"], "🤖 新正文")
+            self.assertEqual(act("批准发送", version).toast.type, "warning")
+            self.pilot.deliver()
+            mm.request.assert_not_called()
+            version = revised["elements"][-1]["actions"][0]["value"]["version"]
+            act("批准发送", version)
+            act("批准发送", version)
+            self.pilot.deliver()
+            self.pilot.deliver()
+        self.assertEqual(
+            mm.request.call_args_list,
+            [
+                call("/api/v4/users/me"),
+                call("/api/v4/channels/direct", [author, author]),
+                call(
+                    "/api/v4/posts?set_online=false",
+                    {
+                        "channel_id": channel,
+                        "message": "🤖 新正文",
+                        "props": {"ai_generated_by": author},
+                    },
+                ),
+            ],
+        )
+        self.assertIn(
+            f"{MATTERMOST}/_redirect/pl/{sent_id}",
+            json.dumps(self.messages.update_card.call_args.args[1]),
+        )
+
+    def test_cancelled_mattermost_self_message_cannot_be_approved(self):
+        self.messages.send.side_effect = ["om_result"]
+        self.pilot.receive_message(
+            direct_message("发送 Mattermost 私信给自己：测试消息")
+        )
+        self.pilot.deliver()
+        version = lark_mattermost.draft_version("测试消息")
+        for action in ("取消发送", "批准发送"):
+            self.pilot.receive(callback(action, post_id="om_result", version=version))
+        with patch.object(pilot, "verified_self_chat") as verify:
+            self.pilot.deliver()
+            verify.assert_not_called()
+
+    def test_cancelled_mattermost_draft_cannot_be_approved(self):
+        self.mattermost_task_notice()
+        self.pilot.receive(callback("开始处理"))
+        with patch.object(
+            pilot, "verified_thread", return_value=(Mock(), {"username": "operator"})
+        ):
+            asyncio.run(self.pilot.execute())
+        self.pilot.deliver()
+        version = lark_mattermost.draft_version("已核对。")
+        response = self.pilot.receive(
+            callback("取消发送", post_id="om_result", version=version)
+        )
+        self.assertEqual(
+            response.card.data["header"]["title"]["content"], "Mattermost 回复已取消"
+        )
+        self.pilot.receive(callback("批准发送", post_id="om_result", version=version))
+        self.assertIsNone(self.pilot.mattermost_replies.claim_reply())
+
+    def test_interrupted_mattermost_publish_cannot_be_repeated(self):
+        task, _ = self.mattermost_task_notice()
+        self.pilot.receive(callback("开始处理"))
+        with patch.object(
+            pilot, "verified_thread", return_value=(Mock(), {"username": "operator"})
+        ):
+            asyncio.run(self.pilot.execute())
+        self.pilot.deliver()
+        version = lark_mattermost.draft_version("已核对。")
+        approval = callback("批准发送", post_id="om_result", version=version)
+        self.pilot.receive(approval)
+        self.assertEqual(self.pilot.mattermost_replies.claim_reply()[0], task)
+        self.pilot.mattermost_replies.recover_interrupted()
+        with patch.object(pilot, "post") as post:
+            response = self.pilot.receive(approval)
+            self.assertEqual(response.toast.type, "warning")
+            self.assertIn("送达未确认", response.toast.content)
+            self.pilot.deliver()
+            post.assert_not_called()
+        self.assertEqual(self.approvals.tasks_in("sending"), [])
+
+    def test_changed_mattermost_source_stops_before_running_and_has_no_send_button(
+        self,
+    ):
+        _, request = self.mattermost_task_notice()
+        self.pilot.receive(callback("开始处理"))
+        mm = Mock()
+        mm.request.side_effect = [
+            {"id": "a" * 26, "email": "operator@example.com"},
+            {
+                "id": "b" * 26,
+                "channel_id": request.channel_id,
+                "root_id": request.root_id,
+                "message": "改了要求",
+            },
+        ]
+        with (
+            patch.object(lark_mattermost, "Api", return_value=mm),
+            patch.object(lark_mattermost, "stored_token", return_value="fixture"),
+        ):
+            asyncio.run(self.pilot.execute())
+        self.run_job.assert_not_awaited()
+        self.pilot.deliver()
+        card = self.messages.send.call_args.args[1]
+        self.assertIn("原消息已变动", card["elements"][0]["text"]["content"])
+        self.assertEqual(
+            self.pilot.receive(callback("批准发送", post_id="om_result")).toast.type,
+            "warning",
+        )
 
     def test_only_owner_can_choose_a_colleague_in_the_bot_dm(self):
         task = self.pending_legacy_card()

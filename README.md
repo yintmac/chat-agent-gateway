@@ -6,11 +6,18 @@ Chat Agent Gateway connects chat platforms to AI agents so you can assign tasks,
 
 The built-in Lark bot displays Chinese labels. You can write OpenProject questions in Chinese or English.
 
-- Send a task as a text message in your private chat with the Lark bot. Follow-up messages stay in the current conversation, including after a restart. Send `新对话` (new conversation) to start a new topic, or put the command and your request in one message, such as `新对话 Summarize this issue`.
+- Send a task in your private chat with the Lark bot. Reply to a specific message to use its conversation. If Codex sees that an unquoted request may be a separate task, it asks you to click **新开会话** or **继续当前会话** before running it. You can also start a conversation directly with `新任务` or `新对话`, followed by the request.
+- Send a PNG, JPEG, or WebP screenshot on its own or in the same rich-text message as your instructions. The gateway queues the message once and attaches the original screenshot to Codex. The bot needs `im:message:readonly` or `im:message.history:readonly` to download images in the messages it receives.
+- Send a file in the bot's private chat to have Codex analyze it. Each task accepts one file attachment up to 30 MB. The gateway streams the download into a temporary file and removes it after the task. Long Codex answers arrive as Markdown attachments. Uploading files requires the bot's file upload permission.
 - With OpenProject configured, send `查一下 OP 上我有哪些未关闭工单` (list my open OpenProject work packages). The bot queries OpenProject and returns the IDs, statuses, and links for open work packages assigned to you.
 - With OpenProject configured and the Codex backend selected, send a ticket number or link to see its status, assignee, and latest comment. You can search by title and follow up in the same conversation, for example, “Any progress on that ticket?”
 - Open the pinned **任务进度** (Task Progress) card to see the current step, elapsed time, queue order, and up to five recent tasks that finished or hit a blocker. The card updates in place and shows when it last refreshed. Send `进度` (progress) to find it.
+- Open a task from the progress card or send `任务 #123`. You can cancel queued work or stop a running Codex execution. Submitting a follow-up to a running task stops the active execution and schedules the update on its saved session. Repository continuations retain the verified workspace and permission scope.
+- Click **快速查工单** or send `我的工单` or `快速查看 #123` to run a read-only OpenProject query in its own queue while Codex works.
+- Send `给工单 #123 评论：已核对` or `把工单 #123 的状态改为「已解决」` to preview an OpenProject change. Click **批准工单更新** to apply it. A status update uses the ticket version shown in approval, so a concurrent edit requires a fresh approval.
 - With the relevant integrations enabled, OpenProject updates and Mattermost @mentions appear as notices in Lark. Use **Reply** on a notice and say what you want done, for example, “Explain this status change.” The bot replies to your message. Replying to an older conversation message brings that topic back into focus.
+- Explicit requests in Mattermost direct messages and mentions include **开始处理**, **只回复**, and **标记收到**. Start work to run Codex and get a private draft, even after you reply to the reminder for clarification. Use **只回复** to write your own message without running Codex, or **标记收到** to add 👀 to the original post. Saving a reply returns to preview. Click **批准发送** to send to the Mattermost thread. Codex drafts carry the 🤖 prefix and the native **AI-generated** mark. Click **取消** to discard a draft.
+- To prepare a Mattermost message to yourself, ask the Lark bot in private chat, for example `测试一下发送一条私信到 MM` or `发送 Mattermost 私信给自己：测试消息`. The same four approval buttons appear on the draft. Approving sends it to the linked Mattermost account's self-chat with the 🤖 prefix and the native **AI-generated** mark.
 - On macOS, double-click **Chat Agent Gateway.app** to open the desktop monitor. On Windows, run the monitor command in the setup section below. The monitor shows whether the gateway is running, the queue size, elapsed time, and steps reported by the backend. It follows the current task by default. You can select a recent task or keep the window on top. The gateway continues running when you close the monitor.
 - You can still use the buttons on existing approval cards or reply to the card with a request. To send the result of an old approval to a colleague, use a command such as `确认 审批1 colleague@example.com`. The recipient must be within the app's availability scope.
 
@@ -36,6 +43,8 @@ You can use Lark with an agent without creating a configuration file. To enable 
 
 With `lark_use_local_codex` enabled, live tasks such as checking CloudWatch logs run from `workspace_root` with network access in the Codex workspace sandbox and automatic approval review. The background process uses the installed CLI and the local service account's credentials. Repository-only requests still use the configured worktree, and OpenProject reads still use the gateway's existing integration.
 
+Lark runs copy the CLI's model, reasoning effort and service tier from `config.toml` into the restricted routing and execution calls. Those calls use the gateway's sandbox and omit the user's MCP configuration. Routing is ephemeral. Execution saves a native Codex session for each conversation and execution scope.
+
 After pairing the Lark bot, run the gateway in a terminal on macOS or Windows. To open the desktop monitor, run the second command in a separate terminal with a Python installation that includes Tk.
 
 ```sh
@@ -47,7 +56,7 @@ To stop a foreground process, wait for active tasks and deliveries to finish, th
 
 ### macOS background service
 
-To start the gateway automatically at login, install a LaunchAgent for your macOS user.
+To start the gateway automatically at login and restart it after an unexpected failure, install a LaunchAgent for your macOS user. While the gateway is running, it prevents idle system sleep on both AC and battery power. The display can still turn off. Lid-closure and explicit sleep follow macOS power rules. To use Lark remotely, keep the Mac logged in and connected.
 
 ```sh
 .venv/bin/python manage.py install
@@ -71,7 +80,7 @@ The gateway stores state under the current user's account.
 
 Lark conversations, tasks, and progress events are stored in `lark/approvals.sqlite3` under the state directory. The `lark` directory also contains the bot binding and OpenProject checkpoints. When run as a macOS LaunchAgent, the gateway writes startup and connection messages to `lark/service.stdout.log` and errors to `lark/service.stderr.log`. The desktop monitor reads local state without changing it.
 
-If startup reports a task interrupted during execution or delivery, check the local changes or Lark chat to determine what happened.
+After a restart, interrupted work returns a blocker. An interrupted delivery is recorded as unconfirmed. Check the local changes or Lark chat before repeating either action.
 
 ## Creating and pairing a Lark bot
 
@@ -109,7 +118,9 @@ After configuring Mattermost, run the binding command in a terminal. Sign in wit
 uv run --locked --no-sync python -m chat_agent_gateway lark bind-mm
 ```
 
-The gateway stores the session in macOS Keychain or Windows Credential Manager and loads it automatically. Run `bind-mm` again when the session expires. Incoming one-to-one messages and direct mentions appear in your paired Lark chat. Click **看原消息** (View original message) to open Mattermost. If the notice references exactly one OpenProject work package, the gateway reads that work package when you reply to the notice. The listener reconnects after a disconnect. Check Mattermost for messages received while it was offline.
+The gateway stores the session in macOS Keychain or Windows Credential Manager and loads it automatically. It alerts you in Lark when the session is close to expiry or invalid. Run `bind-mm` again to renew it. Incoming one-to-one messages and direct mentions appear in Lark. Reconnect scans accessible channels from the last successful checkpoint and deduplicates by post ID. The first run establishes a checkpoint for future messages. Click **看原消息** to open the source post.
+
+If your Mattermost server allows personal access tokens, use `lark bind-mm-token` to enter one in a hidden terminal prompt. The gateway verifies that the token belongs to the linked account and connects over WebSocket before replacing the saved credential. Enter the token in the terminal prompt, never in Lark.
 
 ## Channels and agent backends
 

@@ -1,7 +1,11 @@
 """Durable, owner-initiated chat turns and their observable execution events."""
 
 import json
+import re
 from contextlib import closing
+
+IMAGE_INSTRUCTION = "请看一下我发的截图，说明里面的关键信息。"
+FRESH_DIALOG = re.compile(r"^(?:新对话|新任务)(?=$|[\s：:，,])[\s：:，,]*")
 
 
 class Conversations:
@@ -48,13 +52,37 @@ class Conversations:
             }:
                 db.execute("ALTER TABLE run_event ADD COLUMN detail TEXT")
 
-    def receive(self, chat, message, text, references):
+    def receive(
+        self,
+        chat,
+        message,
+        text,
+        references,
+        *,
+        image_keys=(),
+        input_error=None,
+        quick_openproject=None,
+        reply_to=None,
+        file_key=None,
+        file_name=None,
+        interrupt_task=None,
+        openproject_write=None,
+        continue_task=None,
+    ):
         """Select the conversation and enqueue exactly once in the same transaction."""
         text = text.strip()
-        if not text or not chat or not message:
+        if (
+            not (text or image_keys or file_key or input_error)
+            or not chat
+            or not message
+        ):
             return None
-        fresh = text.split(maxsplit=1)[0] == "新对话"
-        instruction = text.removeprefix("新对话").lstrip() if fresh else text
+        fresh = FRESH_DIALOG.match(text)
+        instruction = text[fresh.end() :] if fresh else text
+        if not instruction and image_keys:
+            instruction = IMAGE_INSTRUCTION
+        if not instruction and file_key:
+            instruction = "请阅读我发的文件并说明关键信息。"
         with closing(self.approvals.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
@@ -64,25 +92,29 @@ class Conversations:
                 return existing[0]
             dialog = None
             quoted_turn = None
-            note = None
-            if references and not fresh:
+            note = input_error
+            assess_dialog = False
+            if references and not fresh and not note:
                 dialog, quoted_turn = self._quoted_dialog(db, chat, references)
                 if dialog is None:
-                    note = "找不到这条引用的上下文。请回复机器人的工单提醒，或在私聊中直接发完整需求。"
-            elif not fresh:
+                    note = (
+                        "请先在原任务的卡片上选择会话，再补充要求。"
+                        if quoted_turn is not None
+                        else "找不到这条引用的上下文。请回复机器人的工单提醒，或在私聊中直接发完整需求。"
+                    )
+            elif not fresh and not note and quick_openproject is None:
                 focus = db.execute(
                     "SELECT dialog FROM dialog_focus WHERE chat=?", (chat,)
                 ).fetchone()
                 dialog = focus[0] if focus else None
+                assess_dialog = dialog is not None
             if note is None:
                 if dialog is None:
                     dialog = db.execute(
                         "INSERT INTO dialog(chat) VALUES (?)", (chat,)
                     ).lastrowid
-                db.execute(
-                    "INSERT INTO dialog_focus VALUES (?,?) ON CONFLICT(chat) DO UPDATE SET dialog=excluded.dialog",
-                    (chat, dialog),
-                )
+                if quick_openproject is None:
+                    self._focus(db, chat, dialog)
                 if not instruction:
                     note = "已开启新对话。把你的需求发给我。"
 
@@ -101,7 +133,7 @@ class Conversations:
             request = {
                 "source": context.get("source", "私聊"),
                 "topic": context.get("topic", "chat"),
-                "summary": instruction or text,
+                "summary": instruction or text or "读取飞书图文消息",
                 "reference": reference,
                 "conversation": True,
                 "workspace": None,
@@ -112,6 +144,30 @@ class Conversations:
             }
             if quoted_turn is not None:
                 request["quoted_turn"] = quoted_turn
+            if assess_dialog:
+                request["assess_dialog"] = True
+            if image_keys:
+                request["lark_image_keys"] = list(image_keys)
+            if file_key:
+                request.update(lark_file_key=file_key, lark_file_name=file_name)
+            if quick_openproject is not None:
+                request["quick_openproject"] = quick_openproject
+            if reply_to:
+                request["lark_reply_to"] = reply_to
+            if openproject_write:
+                request["openproject_write"] = openproject_write
+            if continue_task is not None:
+                request["continue_task"] = continue_task
+            if interrupt_task is not None and not note:
+                changed = db.execute(
+                    """
+                    UPDATE lark_task_run SET interrupt=1 WHERE task_id=?
+                      AND EXISTS (SELECT 1 FROM task WHERE id=? AND status='running')
+                    """,
+                    (interrupt_task, interrupt_task),
+                ).rowcount
+                if changed:
+                    request["priority_followup"] = True
             blocked = dialog is None
             status, label = "approved", "收到消息，已进入队列"
             if note:
@@ -136,18 +192,145 @@ class Conversations:
             return task
 
     @staticmethod
+    def _focus(db, chat, dialog):
+        db.execute(
+            "INSERT INTO dialog_focus VALUES (?,?) ON CONFLICT(chat) DO UPDATE SET dialog=excluded.dialog",
+            (chat, dialog),
+        )
+
+    def prepare_dialog_choice(self, task, reason):
+        with closing(self.approvals.connect()) as db, db:
+            changed = db.execute(
+                """
+                UPDATE task SET status='dialog_choice_ready',
+                    request=json_set(request,'$.dialog_choice_reason',?)
+                WHERE id=? AND status='running'
+                  AND json_type(request,'$.assess_dialog')='true'
+                """,
+                (reason, task),
+            ).rowcount
+            if changed != 1:
+                raise ValueError(
+                    "Conversation selection requires an undecided Lark turn"
+                )
+
+    def start_dialog_choice(self, task):
+        with closing(self.approvals.connect()) as db, db:
+            return db.execute(
+                """
+                UPDATE task SET status='sending' WHERE id=? AND status='dialog_choice_ready'
+                RETURNING json_extract(request,'$.root_id'), json_extract(request,'$.summary'),
+                          json_extract(request,'$.dialog_choice_reason')
+                """,
+                (task,),
+            ).fetchone()
+
+    def dialog_choice_posted(self, task, card_id):
+        with closing(self.approvals.connect()) as db, db:
+            changed = db.execute(
+                """
+                UPDATE task SET status='awaiting_dialog_choice', approval_post_id=?
+                WHERE id=? AND status='sending'
+                  AND json_type(request,'$.dialog_choice_reason')='text'
+                """,
+                (card_id, task),
+            ).rowcount
+            if changed != 1:
+                raise ValueError(
+                    "Conversation selection card is no longer being delivered"
+                )
+            db.execute(
+                "INSERT INTO run_event(task_id,kind,label) VALUES (?,'awaiting_dialog_choice','等待你选择会话')",
+                (task,),
+            )
+
+    def recover_dialog_choices(self):
+        with closing(self.approvals.connect()) as db, db:
+            tasks = db.execute(
+                """
+                UPDATE task SET status='reply_unconfirmed'
+                WHERE status='sending' AND json_type(request,'$.dialog_choice_reason')='text'
+                RETURNING id
+                """
+            ).fetchall()
+            db.executemany(
+                """
+                INSERT INTO run_event(task_id,kind,label,detail)
+                VALUES (?,'reply_unconfirmed','回复送达未确认','会话选择卡发送期间网关中断')
+                """,
+                tasks,
+            )
+
+    def recover_tasks(self):
+        with closing(self.approvals.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """
+                UPDATE task SET status='ready', is_blocked=1,
+                    result='任务执行期间网关中断。请核对已经完成的步骤，再补充要求继续。'
+                WHERE status='running'
+                """
+            )
+            tasks = db.execute(
+                """
+                UPDATE task SET status='reply_unconfirmed' WHERE status IN ('posting','sending')
+                RETURNING id
+                """
+            ).fetchall()
+            db.executemany(
+                """
+                INSERT INTO run_event(task_id,kind,label,detail)
+                VALUES (?,'reply_unconfirmed','投递未确认','发送过程中网关中断，请核对原消息')
+                """,
+                tasks,
+            )
+
+    def choose_dialog(self, card_id, fresh):
+        with closing(self.approvals.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """
+                SELECT t.id, t.request, d.id, d.chat
+                FROM task t JOIN chat_turn c ON c.task_id=t.id JOIN dialog d ON d.id=c.dialog
+                WHERE t.approval_post_id=? AND t.status='awaiting_dialog_choice'
+                """,
+                (card_id,),
+            ).fetchone()
+            if not row:
+                return None
+            task, payload, dialog, chat = row
+            request = json.loads(payload)
+            request.pop("assess_dialog")
+            request.pop("dialog_choice_reason")
+            if fresh:
+                dialog = db.execute(
+                    "INSERT INTO dialog(chat) VALUES (?)", (chat,)
+                ).lastrowid
+                db.execute(
+                    "UPDATE chat_turn SET dialog=? WHERE task_id=?", (dialog, task)
+                )
+                request.update(source="私聊", topic="chat", reference="")
+            self._focus(db, chat, dialog)
+            db.execute(
+                "UPDATE task SET status='approved', topic=?, request=? WHERE id=?",
+                (request["topic"], json.dumps(request, ensure_ascii=False), task),
+            )
+            return request["summary"]
+
+    @staticmethod
     def _quoted_dialog(db, chat, references):
         for ref in dict.fromkeys(references):
             row = db.execute(
                 """
-                SELECT c.dialog,t.id FROM chat_turn c JOIN dialog d ON d.id=c.dialog
+                SELECT c.dialog,t.id,json_type(t.request,'$.dialog_choice_reason')
+                FROM chat_turn c JOIN dialog d ON d.id=c.dialog
                 JOIN task t ON t.id=c.task_id
-                WHERE d.chat=? AND (c.message=? OR t.result_post_id=?)
+                WHERE d.chat=? AND (c.message=? OR t.result_post_id=? OR t.approval_post_id=?)
             """,
-                (chat, ref, ref),
+                (chat, ref, ref, ref),
             ).fetchone()
             if row:
-                return row
+                return (None, row[1]) if row[2] else row[:2]
             notice = db.execute(
                 """
                 SELECT id FROM task WHERE (approval_post_id=? OR result_post_id=?)
@@ -194,10 +377,34 @@ class Conversations:
                     turn["assistant"] = answer
                 yield turn
 
+    def notice_history(self, notice):
+        cursor = 0
+        while True:
+            with closing(self.approvals.connect()) as db:
+                rows = db.execute(
+                    """
+                    SELECT t.id,json_extract(t.request,'$.summary'),t.result,t.status
+                    FROM dialog d JOIN chat_turn c ON c.dialog=d.id JOIN task t ON t.id=c.task_id
+                    WHERE d.notice=? AND t.id>? ORDER BY t.id LIMIT 32
+                    """,
+                    (notice, cursor),
+                ).fetchall()
+            if not rows:
+                return
+            for cursor, instruction, result, status in rows:
+                turn = {"user": instruction}
+                if result is not None and status != "reply_unconfirmed":
+                    turn["assistant"] = result
+                yield turn
+
     def reply_target(self, task):
         with closing(self.approvals.connect()) as db:
             row = db.execute(
-                "SELECT message FROM chat_turn WHERE task_id=?", (task,)
+                """
+                SELECT coalesce(json_extract(t.request,'$.lark_reply_to'),c.message)
+                FROM chat_turn c JOIN task t ON t.id=c.task_id WHERE c.task_id=?
+                """,
+                (task,),
             ).fetchone()
         return row[0] if row else None
 
@@ -236,7 +443,8 @@ class Conversations:
                 """
                 UPDATE task SET status='reply_unconfirmed'
                 WHERE id=? AND status='sending'
-                  AND EXISTS (SELECT 1 FROM chat_turn WHERE task_id=task.id)
+                  AND (EXISTS (SELECT 1 FROM chat_turn WHERE task_id=task.id)
+                       OR json_type(request,'$.mattermost_draft')='true')
                 """,
                 (task,),
             ).rowcount

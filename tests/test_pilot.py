@@ -560,6 +560,19 @@ class CodexRoutingTests(unittest.TestCase):
         self.assertEqual(work.args[1:], (self.repo, None))
         self.assertIn("use read-only commands", "".join(work.args[0]))
 
+    def test_router_cannot_create_mattermost_drafts_for_legacy_requests(self):
+        with self.assertRaisesRegex(
+            BridgeError, "当前任务不支持创建 Mattermost 私信草稿"
+        ):
+            self.run_with_decision(
+                {
+                    "mode": "mattermost_self_draft",
+                    "repository": None,
+                    "evidence_file": None,
+                    "reason": "测试消息",
+                }
+            )
+
     def test_router_cannot_enable_local_codex_for_a_legacy_request(self):
         with self.assertRaisesRegex(BridgeError, "当前会话未启用本机 Codex"):
             self.run_with_decision(

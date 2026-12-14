@@ -78,16 +78,25 @@ def progress_card(view, stamp, chat):
         section(f"最近完成 · 最多 {ROWS_PER_SECTION} 个", recent),
     ]
     if chat:
+        links = [
+            {
+                "tag": "button",
+                "text": plain(f"任务 #{row['id']}"),
+                "value": {"decision": "查看任务", "task_id": row["id"]},
+            }
+            for row in (*current, *waiting, *recent)[:4]
+        ]
+        links.append(
+            {
+                "tag": "button",
+                "text": plain("快速查工单"),
+                "value": {"decision": "快速查工单"},
+            }
+        )
         elements.append(
             {
                 "tag": "action",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": plain("打开原对话"),
-                        "url": chat_link(chat),
-                    }
-                ],
+                "actions": links,
             }
         )
     elements.append(

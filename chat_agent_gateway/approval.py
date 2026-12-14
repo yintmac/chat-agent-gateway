@@ -20,6 +20,7 @@ class Request:
     root_id: str
     update: str = ""
     direct_message: bool = False
+    mattermost_task: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,8 @@ class Approvals:
             del payload["update"]
         if not request.direct_message:
             del payload["direct_message"]
+        if not request.mattermost_task:
+            del payload["mattermost_task"]
         serialized = json.dumps(payload, sort_keys=True)
         event_ids = {request.event_id}
         if related_event_id:

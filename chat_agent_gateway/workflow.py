@@ -45,26 +45,28 @@ class ApprovalWorkflow:
     async def run_task(self, task_id, request):
         return await self.run_job(request)
 
+    def finish_task(self, task_id, request, result, *, blocked):
+        self.approvals.finish(task_id, result, blocked=blocked)
+
     async def execute(self):
         for task_id in self.approvals.tasks_in("approved"):
-            request = self.approvals.claim(task_id)
-            if not request:
-                continue
-            print(f"开始处理任务 {task_id}。", flush=True)
-            try:
-                result, blocked = await self.run_task(task_id, request)
-                self.approvals.finish(task_id, result, blocked=blocked)
-            except (
-                BridgeError,
-                OSError,
-                ValueError,
-                subprocess.SubprocessError,
-            ) as error:
-                detail = (
-                    str(error)
-                    if isinstance(error, BridgeError)
-                    else type(error).__name__
-                )
-                self.approvals.finish(
-                    task_id, f"这次处理卡住了。{detail}", blocked=True
-                )
+            await self.execute_task(task_id)
+
+    async def execute_task(self, task_id):
+        request = self.approvals.claim(task_id)
+        if not request:
+            return
+        print(f"开始处理任务 {task_id}。", flush=True)
+        try:
+            result, blocked = await self.run_task(task_id, request)
+            self.finish_task(task_id, request, result, blocked=blocked)
+        except (
+            BridgeError,
+            OSError,
+            ValueError,
+            subprocess.SubprocessError,
+        ) as error:
+            detail = (
+                str(error) if isinstance(error, BridgeError) else type(error).__name__
+            )
+            self.approvals.finish(task_id, f"这次处理卡住了。{detail}", blocked=True)
