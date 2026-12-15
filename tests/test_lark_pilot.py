@@ -47,7 +47,7 @@ def callback(
         {
             "event": {
                 "operator": {"open_id": owner},
-                "context": {"open_message_id": post_id},
+                "context": {"open_message_id": post_id, "open_chat_id": "oc_dm"},
                 "action": {
                     "value": {
                         "decision": action,
@@ -942,6 +942,49 @@ class LarkPilotTest(unittest.TestCase):
         )
         self.assertEqual(self.approvals.tasks_in("sent"), [task])
 
+    def test_assignment_requires_owner_click_and_replies_once_to_notice(self):
+        change = "受理人 已从 A 更改为 B"
+        self.approvals.enqueue(
+            replace(
+                self.request,
+                summary=f"#123 工单标题\n\n{change}\n\n完整描述",
+                update=f"分配给你的工单\n{change}",
+                openproject_assignment=True,
+            )
+        )
+        self.pilot.deliver()
+        card = self.messages.send.call_args.args[1]
+        self.assertEqual(json.dumps(card, ensure_ascii=False).count(change), 1)
+        buttons = card["elements"][-1]["actions"]
+        self.assertEqual(
+            [b["text"]["content"] for b in buttons], ["开始处理", "看工单"]
+        )
+        action = buttons[0]["value"]["decision"]
+        self.assertEqual(
+            self.pilot.receive(callback(action, owner="ou_other")).toast.type, "warning"
+        )
+        self.assertEqual(self.approvals.tasks_in("approved"), [])
+        self.assertEqual(self.pilot.receive(callback(action)).toast.type, "success")
+        self.assertEqual(self.pilot.receive(callback(action)).toast.type, "warning")
+        asyncio.run(self.pilot.execute())
+        self.run_job.assert_awaited_once()
+        request = self.run_job.await_args.args[0]
+        self.assertIn("完整描述", request["reference"])
+        self.assertEqual(request["topic"], "ticket:123")
+        self.assertEqual(
+            request["openproject_scope"]["conversation_ticket_ids"], ("123",)
+        )
+        self.pilot.deliver()
+        self.messages.reply.assert_called_once_with(POST_ID, "已核对。")
+        self.op.request.assert_not_called()
+
+    def test_regular_update_cannot_start_assignment_even_with_matching_text(self):
+        self.approvals.enqueue(replace(self.request, update="分配给你的工单"))
+        self.pilot.deliver()
+        response = self.pilot.receive(callback(pilot.START_ASSIGNMENT))
+        self.assertEqual(response.toast.type, "warning")
+        self.assertEqual(self.approvals.tasks_in("approved"), [])
+
     def test_legacy_short_body_stays_visible_and_long_body_is_folded(self):
         for length in (120, 121, 2001):
             with self.subTest(length=length):
@@ -1003,6 +1046,35 @@ class LarkPilotTest(unittest.TestCase):
         self.op.request.assert_called_once_with("/api/v3/work_packages/123")
         self.assertIn("#123 工单标题", self.run_job.call_args.args[0]["reference"])
         self.assertEqual(self.run_job.call_args.args[0]["summary"], "解释这条消息")
+
+    def test_project_activity_link_in_mention_is_a_task_with_ticket_context(self):
+        owner = "a" * 26
+        link = f"{OPENPROJECT}/projects/os-and-platform/work_packages/20132/activity"
+        text = f"@operator {link} 老师可以帮忙看看这个问题，梳理一下这一块partyid的逻辑"
+        self.assertEqual(pilot.ticket_references(text), ("20132",))
+        post = {
+            "id": "b" * 26,
+            "user_id": "c" * 26,
+            "channel_id": "d" * 26,
+            "message": text,
+        }
+        enqueue_notification(
+            {
+                "event": "posted",
+                "data": {"post": json.dumps(post), "mentions": json.dumps([owner])},
+            },
+            {"id": owner, "username": "operator"},
+            self.approvals,
+        )
+        self.pilot.deliver()
+        elements = self.messages.send.call_args.args[1]["elements"]
+        self.assertIn("Mattermost @你 · #20132", elements[0]["text"]["content"])
+        self.assertEqual(
+            [a["text"]["content"] for a in elements[-1]["actions"]],
+            ["开始处理", "只回复", "标记收到", "看原消息"],
+        )
+        self.assertEqual(self.approvals.tasks_in("approved"), [])
+        self.op.request.assert_not_called()
 
     def test_direct_mattermost_message_to_owner_is_forwarded_once_as_a_notice(self):
         person = {"id": "a" * 26, "username": "operator"}
@@ -1109,7 +1181,7 @@ class LarkPilotTest(unittest.TestCase):
         self.pilot.deliver()
         return task, request
 
-    def test_mattermost_small_talk_and_fyi_only_send_reminders(self):
+    def test_mattermost_small_talk_and_fyi_offer_actions_without_starting_work(self):
         owner, sender = "a" * 26, "c" * 26
         samples = (
             ("d", "D", "早上好，周末玩得怎么样？"),
@@ -1145,12 +1217,9 @@ class LarkPilotTest(unittest.TestCase):
         ):
             actions = delivery.args[1]["elements"][-1]["actions"]
             self.assertEqual(
-                [button["text"]["content"] for button in actions], ["看原消息"]
+                [button["text"]["content"] for button in actions],
+                ["开始处理", "只回复", "标记收到", "看原消息"],
             )
-            response = self.pilot.receive(
-                callback("开始处理", post_id=f"om_notice_{key}")
-            )
-            self.assertEqual(response.toast.type, "warning")
         asyncio.run(self.pilot.execute())
         self.run_job.assert_not_awaited()
 

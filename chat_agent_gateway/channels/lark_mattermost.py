@@ -6,7 +6,6 @@ from hashlib import sha256
 
 from ..notify import MATTERMOST, Api, BridgeError
 from .mattermost import direct_channel, mattermost_identity, mm_id
-from .mattermost_intent import Intent, classify
 from .mattermost_watch import stored_token
 
 
@@ -190,19 +189,11 @@ class MattermostReplies:
             ).fetchall()
             for task, payload in rows:
                 request = json.loads(payload)
-                intent = classify(
-                    request["summary"],
-                    recipient=username,
-                    direct_message=request.get("direct_message", False),
-                )
-                request.update(
-                    mattermost_notice_version=1, mattermost_task=intent is Intent.WORK
-                )
+                request.update(mattermost_notice_version=1, mattermost_task=True)
                 db.execute(
                     "UPDATE task SET request=? WHERE id=?", (json.dumps(request), task)
                 )
-                if request["mattermost_task"]:
-                    self.dirty_notice(db, task)
+                self.dirty_notice(db, task)
 
     def notices_to_refresh(self):
         with closing(self.approvals.connect()) as db:

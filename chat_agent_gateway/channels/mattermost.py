@@ -30,6 +30,7 @@ from ..notify import (
     newest_notification,
     openproject_client,
 )
+from ..openproject_queries import WORK_PACKAGE_LINK_PATH
 from ..openproject_watch import assigned_open_tickets, ticket_summary
 from ..paths import PROJECT_DIR, STATE_DIR
 from ..workspaces import (
@@ -45,7 +46,9 @@ MATTERMOST_ID = re.compile(r"^[a-z0-9]{26}$")
 USERNAME = re.compile(r"^@[a-z0-9._-]{1,64}$")
 SELF_CHAT_COMMAND = re.compile(r"(确认|取消)\s+审批([1-9][0-9]{0,18})((?:\s+\S+){0,2})")
 OP_HOST = urlsplit(OPENPROJECT).netloc
-OP_LINK = rf"(?<![\w.-]){re.escape(OP_HOST)}/work_packages/|" if OP_HOST else ""
+OP_LINK = (
+    rf"(?<![\w.-]){re.escape(OP_HOST)}{WORK_PACKAGE_LINK_PATH}|" if OP_HOST else ""
+)
 TICKET_REF = re.compile(rf"(?:{OP_LINK}(?<!\w)#)([1-9][0-9]*)")
 
 

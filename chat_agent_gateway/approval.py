@@ -21,6 +21,7 @@ class Request:
     update: str = ""
     direct_message: bool = False
     mattermost_task: bool = False
+    openproject_assignment: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,8 @@ class Approvals:
             del payload["direct_message"]
         if not request.mattermost_task:
             del payload["mattermost_task"]
+        if not request.openproject_assignment:
+            del payload["openproject_assignment"]
         serialized = json.dumps(payload, sort_keys=True)
         event_ids = {request.event_id}
         if related_event_id:

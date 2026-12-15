@@ -8,8 +8,9 @@ OPENPROJECT_READS = ("assigned_open", "search_title", "ticket_progress")
 
 NUMBER = r"[1-9][0-9]{0,18}"
 NUMBER_TOKEN = re.compile(rf"(?<![a-zA-Z0-9])({NUMBER})(?![a-zA-Z0-9])")
+WORK_PACKAGE_LINK_PATH = r"/(?:projects/[a-z0-9_-]+/)?work_packages/"
 TICKET_LINK = (
-    rf"{re.escape(OPENPROJECT)}/work_packages/({NUMBER})(?![a-z0-9_])|"
+    rf"{re.escape(OPENPROJECT)}{WORK_PACKAGE_LINK_PATH}({NUMBER})(?![a-z0-9_])|"
     if OPENPROJECT
     else ""
 )

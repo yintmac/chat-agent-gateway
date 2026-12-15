@@ -110,6 +110,7 @@ TASK_COMMAND = re.compile(r"任务\s*#?([1-9][0-9]{0,17})")
 QUICK_TICKET_COMMAND = re.compile(r"快速查看\s*#?([1-9][0-9]{0,17})")
 DIALOG_ACTIONS = {"新开会话": True, "继续当前会话": False}
 START_MATTERMOST_TASK = "开始处理"
+START_ASSIGNMENT = "开始处理工单"
 MANUAL_MATTERMOST_REPLY = "只回复"
 ACKNOWLEDGE_MATTERMOST = "标记收到"
 MATTERMOST_SELF_COMMAND = re.compile(
@@ -733,6 +734,7 @@ def approval_card(
     details=None,
     from_mattermost=False,
     mattermost_task=False,
+    assignment=False,
     mattermost_status=None,
     receipt=None,
     notice=False,
@@ -747,6 +749,8 @@ def approval_card(
         for action in (() if notice else ("确认", "取消"))
     ]
     available = mattermost_status in (None, "notified", "discussed")
+    if assignment:
+        actions.append(card_button("开始处理", decision=START_ASSIGNMENT, primary=True))
     if mattermost_task and available:
         actions.append(
             card_button(
@@ -784,7 +788,9 @@ def approval_card(
         )
     if notice and (not from_mattermost or (mattermost_task and available)):
         instruction = "回复这条提醒，告诉我你想怎么处理。"
-        if mattermost_task:
+        if assignment:
+            instruction = "点「开始处理」分析工单，结果会回复到这里。"
+        elif mattermost_task:
             instruction = "点「开始处理」交给 Codex，也可以回复这条提醒补充要求。"
         elements.append({"tag": "note", "elements": [plain(instruction)]})
     if from_mattermost and notice:
@@ -818,7 +824,7 @@ def approval_card(
     return {
         "config": {
             "enable_forward": False,
-            **({"update_multi": True} if from_mattermost else {}),
+            **({"update_multi": True} if from_mattermost or assignment else {}),
         },
         "header": {"title": plain(title)},
         "elements": elements,
@@ -940,6 +946,13 @@ def ticket_card(task, request, *, mattermost_status=None, receipt=None):
         title = f"{title}\n\n{preview}"
         if body == preview:
             body = ""
+        elif not from_mattermost:
+            # Only omit complete paragraphs already visible in the preview.
+            while body:
+                first, _, rest = body.partition("\n\n")
+                if not first or first not in preview.splitlines():
+                    break
+                body = rest
     elif len(body) <= 120 and len(body.splitlines()) <= 3:
         if body:
             title = f"{title}\n\n{body}"
@@ -954,6 +967,8 @@ def ticket_card(task, request, *, mattermost_status=None, receipt=None):
         details=body,
         from_mattermost=from_mattermost,
         mattermost_task=from_mattermost and request.get("mattermost_task", False),
+        assignment=not from_mattermost
+        and request.get("openproject_assignment") is True,
         mattermost_status=mattermost_status,
         receipt=receipt,
         notice=True,
@@ -972,7 +987,12 @@ def action_data(data, owner):
         APPROVAL_ACTIONS
         | OP_WRITE_ACTIONS
         | TASK_ACTIONS
-        | {START_MATTERMOST_TASK, MANUAL_MATTERMOST_REPLY, ACKNOWLEDGE_MATTERMOST}
+        | {
+            START_ASSIGNMENT,
+            START_MATTERMOST_TASK,
+            MANUAL_MATTERMOST_REPLY,
+            ACKNOWLEDGE_MATTERMOST,
+        }
         | MATTERMOST_REPLY_ACTIONS.keys()
         | DIALOG_ACTIONS.keys()
     ):
@@ -1322,6 +1342,13 @@ class LarkChannel(ApprovalWorkflow):
                     }
                 }
             )
+        if action == START_ASSIGNMENT:
+            task = self.dialogs.start_assignment(
+                data.event.context.open_chat_id, post_id
+            )
+            if task is None:
+                return toast("这张指派卡已处理或不可用。", "warning")
+            return toast(f"任务 #{task} 已排队，结果会回复到这里。")
         if action == START_MATTERMOST_TASK:
             if self.mattermost_replies.start_task(post_id):
                 return toast("已排队。处理完会把回复草稿发到这里。")

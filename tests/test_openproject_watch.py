@@ -157,6 +157,19 @@ class AssignedTicketTests(unittest.TestCase):
         self.assertEqual(json.loads(self.state.read_text()), {})
         self.assertEqual(len(self.approvals.tasks_in("queued")), 1)
 
+    def test_only_assignment_notifications_offer_work(self):
+        for reason in ("assigned", "watched", "mentioned", None):
+            self.api.request.return_value = ticket()
+            request = personal_notification_request(
+                self.api,
+                {
+                    "id": 42,
+                    "reason": reason,
+                    "_links": {"resource": {"href": "/api/v3/work_packages/12"}},
+                },
+            )
+            self.assertEqual(request.openproject_assignment, reason == "assigned")
+
     def test_retry_links_previous_notification_key_to_the_same_activity(self):
         self.api.request.side_effect = [
             activity(8, ("Status changed from New to In Progress",)),

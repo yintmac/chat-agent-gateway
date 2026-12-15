@@ -4,6 +4,9 @@ import json
 import re
 from contextlib import closing
 
+from .notify import OPENPROJECT
+from .openproject_queries import TICKET_TOPIC
+
 IMAGE_INSTRUCTION = "请看一下我发的截图，说明里面的关键信息。"
 FRESH_DIALOG = re.compile(r"^(?:新对话|新任务)(?=$|[\s：:，,])[\s：:，,]*")
 
@@ -52,6 +55,16 @@ class Conversations:
             }:
                 db.execute("ALTER TABLE run_event ADD COLUMN detail TEXT")
 
+    def start_assignment(self, chat, card):
+        return self.receive(
+            chat,
+            f"assignment:{card}",
+            "请分析这张分配给我的 OpenProject 工单，核对相关代码和现状，在飞书给出结论和处理建议。不要直接修改工单或对外发送消息。",
+            (card,),
+            reply_to=card,
+            assignment=True,
+        )
+
     def receive(
         self,
         chat,
@@ -68,6 +81,7 @@ class Conversations:
         interrupt_task=None,
         openproject_write=None,
         continue_task=None,
+        assignment=False,
     ):
         """Select the conversation and enqueue exactly once in the same transaction."""
         text = text.strip()
@@ -89,7 +103,26 @@ class Conversations:
                 "SELECT task_id FROM chat_turn WHERE message=?", (message,)
             ).fetchone()
             if existing:
-                return existing[0]
+                return None if assignment else existing[0]
+            if assignment:
+                row = db.execute(
+                    """
+                    SELECT topic,request FROM task
+                    WHERE approval_post_id=? AND status IN ('notified','discussed')
+                      AND json_type(request,'$.openproject_assignment')='true'
+                      AND EXISTS (SELECT 1 FROM event WHERE task_id=task.id AND id LIKE 'op:%')
+                    """,
+                    (reply_to,),
+                ).fetchone()
+                if (
+                    not row
+                    or not OPENPROJECT
+                    or not (ticket := TICKET_TOPIC.fullmatch(row[0]))
+                ):
+                    return None
+                original = json.loads(row[1])
+                if original.get("source") != f"{OPENPROJECT}/work_packages/{ticket[1]}":
+                    return None
             dialog = None
             quoted_turn = None
             note = input_error

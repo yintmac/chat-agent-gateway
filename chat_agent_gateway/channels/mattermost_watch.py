@@ -30,7 +30,6 @@ from .mattermost import (
     mm_id,
     sign_in_mattermost,
 )
-from .mattermost_intent import Intent, classify
 
 KEYCHAIN_SERVICE = "chat-agent-gateway-lark-mattermost-session"
 TOKEN = re.compile(r"[A-Za-z0-9._~-]+")
@@ -111,10 +110,7 @@ def enqueue_post(record, person, approvals, *, direct_message, mentions):
         direct_message=direct_message,
     )
     if request:
-        intent = classify(
-            request.summary, recipient=person["username"], direct_message=direct_message
-        )
-        approvals.enqueue(replace(request, mattermost_task=intent is Intent.WORK))
+        approvals.enqueue(replace(request, mattermost_task=True))
 
 
 def catch_up(mm, person, approvals, path):

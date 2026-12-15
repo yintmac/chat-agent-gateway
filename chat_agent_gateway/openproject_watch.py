@@ -80,6 +80,7 @@ def activity_request(ticket, activity, event_id, details=None, *, reason=None):
         channel_id="",
         root_id="",
         update="\n".join(part for part in update if part),
+        openproject_assignment=reason == "assigned",
     )
 
 
